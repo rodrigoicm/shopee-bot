@@ -15,6 +15,7 @@
                     <select name="sales_platform" class="form-select form-select-sm" onchange="this.form.submit()">
                         <option value="all" {{ 'selected' if sales_platform == 'all' else '' }}>🌐 Todas as Plataformas</option>
                         <option value="shopee" {{ 'selected' if sales_platform == 'shopee' else '' }}>🟠 Shopee</option>
+                        <option value="ml" {{ 'selected' if sales_platform == 'ml' else '' }}>🟡 Mercado Livre</option>
                     </select>
                 </div>
                 <div class="col-md-3">

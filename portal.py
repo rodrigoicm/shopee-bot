@@ -9,6 +9,7 @@ import time
 import logging
 import asyncio
 import html
+import ml_affiliate
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from database import DB_NAME, get_config, update_config, add_to_queue, delete_offer
@@ -21,6 +22,11 @@ from whatsapp_service import (
     send_whatsapp_message as trigger_whatsapp_dispatch,
     WHATSAPP_GROUP_PRINCIPAL,
     WHATSAPP_GROUP_PARCERIA,
+)
+from shopee_service import (
+    ShopeeAffiliateAPI,
+    SHOPEE_SEARCH_METHODS,
+    DEFAULT_SHOPEE_SEARCH_METHODS,
 )
 
 try:
@@ -207,16 +213,7 @@ async def validate_video(
     api = ShopeeAffiliateAPI(app_id, app_secret)
     full_url = await asyncio.to_thread(api.resolve_short_link, product_url.strip())
     try:
-        from bot import ml_state
-
-        if not ml_state.browser:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "❌ O Browser do Playwright não está ativo. Rode pelo app_runner.py!",
-                }
-            )
-        vid_url = await api.extract_shopee_video_fast(ml_state.browser, full_url)
+        vid_url = await api.extract_shopee_video_fast(None, full_url)
         if vid_url:
             return JSONResponse(
                 {
@@ -390,6 +387,44 @@ async def dashboard(
     shopee_cats_updated_at = configs.get(
         "shopee_categories_updated_at", "Ainda não sincronizado (usando padrão)"
     )
+    shopee_min_price = configs.get("shopee_min_price", "15")
+    shopee_max_price = configs.get("shopee_max_price", "350")
+    shopee_min_discount = configs.get("shopee_min_discount", "10")
+    shopee_min_commission = configs.get("shopee_min_commission", "5")
+
+    shopee_methods_raw = configs.get(
+        "shopee_search_methods", DEFAULT_SHOPEE_SEARCH_METHODS
+    )
+    shopee_active_methods = [
+        m.strip()
+        for m in shopee_methods_raw.split(",")
+        if m.strip() in SHOPEE_SEARCH_METHODS
+    ]
+    shopee_active_methods_labels = (
+        ", ".join(SHOPEE_SEARCH_METHODS[m] for m in shopee_active_methods)
+        or "Automático (Maior Comissão + Top Ofertas)"
+    )
+
+    shopee_methods_config_html = ""
+    shopee_methods_lab_html = ""
+    for m_idx, (m_key, m_label) in enumerate(SHOPEE_SEARCH_METHODS.items()):
+        m_checked = "checked" if m_key in shopee_active_methods else ""
+        shopee_methods_config_html += f"""
+        <div class="col-md-4 col-sm-6">
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="shopee_method_checks" value="{m_key}" id="shpMet{m_idx}" {m_checked}>
+                <label class="form-check-label small fw-semibold" for="shpMet{m_idx}">{html.escape(m_label)}</label>
+            </div>
+        </div>
+        """
+        shopee_methods_lab_html += f"""
+        <div class="col-md-4 col-sm-6">
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="methods" value="{m_key}" id="labShpMet{m_idx}" {m_checked}>
+                <label class="form-check-label small fw-semibold" for="labShpMet{m_idx}">{html.escape(m_label)}</label>
+            </div>
+        </div>
+        """
 
     available_shopee_cats = ShopeeAffiliateAPI.get_available_shopee_categories()
 
@@ -558,36 +593,46 @@ async def dashboard(
     amazon_deals_url = configs.get(
         "amazon_deals_url", "https://www.amazon.com.br/deals"
     )
-    amazon_target_cats_raw = configs.get("amazon_target_categories", "")
-    amazon_target_cats_set = {
-        c.strip() for c in amazon_target_cats_raw.split(",") if c.strip()
-    }
+    amazon_auto_expand_diapers = configs.get("amazon_auto_expand_diapers", "1") == "1"
+    amazon_default_cats = amazon_auto.DEFAULT_CATEGORIES if AMAZON_AVAILABLE else ""
+    amazon_target_cats_raw = configs.get("amazon_target_categories")
+    if amazon_target_cats_raw is None:
+        amazon_target_cats_raw = amazon_default_cats
 
-    amazon_categories = amazon_auto.AMAZON_CATEGORIES if AMAZON_AVAILABLE else {}
+    amazon_target_cats_list = [
+        c.strip() for c in amazon_target_cats_raw.split(",") if c.strip()
+    ]
+    amazon_target_cats_lower = {c.lower() for c in amazon_target_cats_list}
+    amazon_cats_updated_at = configs.get(
+        "amazon_categories_updated_at", "Ainda não sincronizado (usando padrão)"
+    )
+
+    amazon_categories = (
+        amazon_auto.get_available_amazon_categories() if AMAZON_AVAILABLE else {}
+    )
+    known_amazon_lower = {k.lower() for k in amazon_categories.keys()}
     amazon_cat_extra_str = ", ".join(
-        c for c in amazon_target_cats_set if c not in amazon_categories
+        c for c in amazon_target_cats_list if c.lower() not in known_amazon_lower
     )
 
     amazon_cat_config_html = ""
+    amazon_cat_lab_html = ""
     for idx, (slug, meta) in enumerate(amazon_categories.items()):
-        is_checked = "checked" if slug in amazon_target_cats_set else ""
+        is_checked = "checked" if slug.lower() in amazon_target_cats_lower else ""
+        label_safe = html.escape(meta["label"])
         amazon_cat_config_html += f"""
         <div class="col-md-3 col-sm-6">
             <div class="form-check">
                 <input class="form-check-input" type="checkbox" name="amazon_cat_checks" value="{slug}" id="amzCat{idx}" {is_checked}>
-                <label class="form-check-label small" for="amzCat{idx}">{html.escape(meta['label'])}</label>
+                <label class="form-check-label small" for="amzCat{idx}">{label_safe}</label>
             </div>
         </div>
         """
-
-    amazon_cat_lab_html = ""
-    for idx, (slug, meta) in enumerate(amazon_categories.items()):
-        is_checked = "checked" if slug in amazon_target_cats_set else ""
         amazon_cat_lab_html += f"""
         <div class="col-md-3 col-sm-6">
             <div class="form-check">
                 <input class="form-check-input" type="checkbox" name="cats" value="{slug}" id="labAmzCat{idx}" {is_checked}>
-                <label class="form-check-label small" for="labAmzCat{idx}">{html.escape(meta['label'])}</label>
+                <label class="form-check-label small" for="labAmzCat{idx}">{label_safe}</label>
             </div>
         </div>
         """
@@ -657,30 +702,105 @@ async def dashboard(
             "data": comp_report,
         }
 
-    # Vendas (lazy load)
+    # Vendas (lazy load: Shopee + Mercado Livre)
     sales_cache_key = f"{sales_days}_{sales_platform}"
     if tab == "vendas" and (
         _PORTAL_CACHE["sales"]["key"] != sales_cache_key
         or (now_ts - _PORTAL_CACHE["sales"]["ts"]) > 120
     ):
-        app_id = os.environ.get("SHOPEE_APP_ID")
-        app_secret = os.environ.get("SHOPEE_APP_SECRET")
-        if app_id and app_secret and sales_platform in ("all", "shopee"):
-            try:
-                api_sales = ShopeeAffiliateAPI(app_id, app_secret)
-                fetched_sales = await asyncio.to_thread(
-                    api_sales.get_sales_report, sales_days
-                )
-                _PORTAL_CACHE["sales"] = {
-                    "ts": now_ts,
-                    "key": sales_cache_key,
-                    "data": fetched_sales,
-                }
-            except Exception as e:
-                logger.error(f"Erro ao carregar vendas Shopee: {e}")
+        merged_sales = {
+            "days": sales_days,
+            "total_orders": 0,
+            "pending_orders": 0,
+            "completed_orders": 0,
+            "cancelled_orders": 0,
+            "total_gmv": 0.0,
+            "total_commission": 0.0,
+            "completed_commission": 0.0,
+            "pending_commission": 0.0,
+            "orders": [],
+        }
 
+        def _order_sort_ts(o: dict) -> float:
+            if o.get("sort_ts"):
+                return float(o["sort_ts"])
+            raw_dt = str(o.get("purchase_time") or "").strip()
+            for fmt in (
+                "%d/%m/%Y %H:%M",
+                "%d/%m/%Y %H:%M:%S",
+                "%d/%m/%Y",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d",
+            ):
+                try:
+                    return datetime.strptime(raw_dt, fmt).timestamp()
+                except Exception:
+                    continue
+            return 0.0
+
+        def _merge_report(rep: dict, default_platform: str):
+            if not rep:
+                return
+            merged_sales["total_orders"] += int(rep.get("total_orders") or 0)
+            merged_sales["pending_orders"] += int(rep.get("pending_orders") or 0)
+            merged_sales["completed_orders"] += int(rep.get("completed_orders") or 0)
+            merged_sales["cancelled_orders"] += int(rep.get("cancelled_orders") or 0)
+            merged_sales["total_gmv"] += float(rep.get("total_gmv") or 0.0)
+            merged_sales["total_commission"] += float(
+                rep.get("total_commission") or 0.0
+            )
+            merged_sales["completed_commission"] += float(
+                rep.get("completed_commission") or 0.0
+            )
+            merged_sales["pending_commission"] += float(
+                rep.get("pending_commission") or 0.0
+            )
+            for ord_i in rep.get("orders") or []:
+                item_copy = dict(ord_i)
+                item_copy.setdefault("platform", default_platform)
+                merged_sales["orders"].append(item_copy)
+
+        if sales_platform in ("all", "shopee"):
+            app_id = os.environ.get("SHOPEE_APP_ID")
+            app_secret = os.environ.get("SHOPEE_APP_SECRET")
+            if app_id and app_secret:
+                try:
+                    api_sales = ShopeeAffiliateAPI(app_id, app_secret)
+                    fetched_shopee = await asyncio.to_thread(
+                        api_sales.get_sales_report, sales_days
+                    )
+                    _merge_report(fetched_shopee, "Shopee")
+                except Exception as e:
+                    logger.error(f"Erro ao carregar vendas Shopee: {e}")
+
+        if sales_platform in ("all", "ml"):
+            try:
+                fetched_ml = await asyncio.to_thread(
+                    ml_affiliate.get_ml_sales_report, sales_days
+                )
+                _merge_report(fetched_ml, "Mercado Livre")
+            except Exception as e:
+                logger.error(f"Erro ao carregar vendas Mercado Livre: {e}")
+
+        merged_sales["total_gmv"] = round(merged_sales["total_gmv"], 2)
+        merged_sales["total_commission"] = round(merged_sales["total_commission"], 2)
+        merged_sales["completed_commission"] = round(
+            merged_sales["completed_commission"], 2
+        )
+        merged_sales["pending_commission"] = round(
+            merged_sales["pending_commission"], 2
+        )
+        merged_sales["orders"].sort(key=_order_sort_ts, reverse=True)
+
+        _PORTAL_CACHE["sales"] = {
+            "ts": now_ts,
+            "key": sales_cache_key,
+            "data": merged_sales,
+        }
+
+    # Sempre fora do if acima (4 espaços de indentação)
     sales_data = _PORTAL_CACHE["sales"]["data"]
-    filtered_orders = sales_data["orders"]
+    filtered_orders = sales_data.get("orders", [])
     if sales_status == "pending":
         filtered_orders = [
             o for o in filtered_orders if o["status_label"] == "Pendente"
@@ -920,9 +1040,8 @@ async def dashboard(
                 if cand.get("discount_pct")
                 else ""
             )
-            c_meta = (
-                f"⭐ {cand.get('rating', 0):.1f} | 🔥 {cand.get('sales', 0)} vendidos"
-            )
+            c_comm = cand.get("commission_pct", 0)
+            c_meta = f"⭐ {cand.get('rating', 0):.1f} | 🔥 {cand.get('sales', 0)} vendidos | 💰 {c_comm:.1f}% com."
             sug_kw = _suggest_first_keyword(cand.get("title", ""))
 
             shp_cards_html += f"""
@@ -994,8 +1113,8 @@ async def dashboard(
                     <div class="col-md-9 small">
                         <div>
                             <b>⏱️ Tempo:</b> {shopee_lab_data.get('elapsed_ms', 0)} ms |
-                            <b>📦 Pool Categorias:</b> {shopee_lab_data.get('raw_cat_count', 0)} |
-                            <b>📦 Pool Geral:</b> {shopee_lab_data.get('raw_gen_count', 0)} |
+                            <b>📦 Pool Válido:</b> {shopee_lab_data.get('total_pool', 0)} |
+                            <b>🎚️ Relaxamento:</b> Nível {shopee_lab_data.get('relax_level', 0)} |
                             <b>🛡️ Repetidos/Bloqueados Barrados:</b> {shopee_lab_data.get('skipped_duplicates', 0)}
                         </div>
                         <div class="mt-1"><b>✅ Categorias lidas:</b> {acc_badges}</div>
@@ -1395,12 +1514,28 @@ async def dashboard(
                     else "<span class='badge bg-warning text-dark'>⏳ Pendente</span>"
                 )
             )
+            plat = ord_item.get("platform", "Shopee")
+            if "mercado" in plat.lower():
+                plat_badge = (
+                    "<span class='badge bg-warning text-dark'>Mercado Livre</span>"
+                )
+            else:
+                plat_badge = "<span class='badge' style='background-color:#ee4d2d;'>Shopee</span>"
+
+            summary_safe = html.escape(ord_item["items_summary"])
+            prod_link = ord_item.get("product_url") or ""
+            summary_cell = (
+                f'<a href="{html.escape(prod_link)}" target="_blank" class="text-decoration-none text-dark">{summary_safe}</a>'
+                if prod_link
+                else summary_safe
+            )
+
             sales_rows_html += f"""
             <tr>
                 <td>{ord_item['purchase_time']}</td>
-                <td><span class='badge' style='background-color:#ee4d2d;'>Shopee</span></td>
+                <td>{plat_badge}</td>
                 <td><code>{html.escape(ord_item['order_id'])}</code></td>
-                <td style="max-width:360px;" class="text-truncate" title="{html.escape(ord_item['items_summary'])}">{html.escape(ord_item['items_summary'])}</td>
+                <td style="max-width:360px;" class="text-truncate" title="{summary_safe}">{summary_cell}</td>
                 <td class="text-center">{ord_item['items_count']}</td>
                 <td>{format_brl(ord_item['order_amount'])}</td>
                 <td class="fw-bold text-success">{format_brl(ord_item['commission'])}</td>
@@ -1455,6 +1590,13 @@ async def dashboard(
             "shopee_cat_lab_html": shopee_cat_lab_html,
             "shopee_custom_cats_str": shopee_custom_cats_str,
             "shopee_lab_results_html": shopee_lab_results_html,
+            "shopee_min_price": shopee_min_price,
+            "shopee_max_price": shopee_max_price,
+            "shopee_min_discount": shopee_min_discount,
+            "shopee_min_commission": shopee_min_commission,
+            "shopee_methods_config_html": shopee_methods_config_html,
+            "shopee_methods_lab_html": shopee_methods_lab_html,
+            "shopee_active_methods_labels": shopee_active_methods_labels,
             # Mercado Livre
             "ml_best_pct": ml_best_pct,
             "ml_offers_pct": ml_offers_pct,
@@ -1483,6 +1625,9 @@ async def dashboard(
             "amazon_cat_lab_html": amazon_cat_lab_html,
             "amazon_cat_extra_str": amazon_cat_extra_str,
             "amazon_lab_results_html": amazon_lab_results_html,
+            "available_amazon_cats_count": len(amazon_categories),
+            "amazon_cats_updated_at": amazon_cats_updated_at,
+            "amazon_auto_expand_diapers": amazon_auto_expand_diapers,
             # Comparador / Anti-Repetição
             "scan_days": scan_days,
             "comp_store": comp_store,
@@ -1500,6 +1645,7 @@ async def dashboard(
             "sales_platform": sales_platform,
             "sales_status": sales_status,
             "sales_data": sales_data,
+            "filtered_orders": filtered_orders,
             "sales_gmv_brl": format_brl(sales_data["total_gmv"]),
             "sales_comm_brl": format_brl(sales_data["total_commission"]),
             "sales_completed_comm_brl": format_brl(sales_data["completed_commission"]),
@@ -1555,6 +1701,28 @@ async def sync_ml_categories_route(
         )
     return RedirectResponse(
         url=f"/?tab=config&cfg_sub=ml&selected_date={selected_date}&synced_cats={count_synced}&synced_store=Mercado%20Livre",
+        status_code=303,
+    )
+
+
+@app.post("/amazon/sync-categories")
+async def sync_amazon_categories_route(
+    selected_date: str = Form(""),
+    return_tab: str = Form("config"),
+):
+    count_synced = 0
+    if AMAZON_AVAILABLE:
+        cats_dict, ok = await asyncio.to_thread(
+            amazon_auto.fetch_dynamic_amazon_categories
+        )
+        count_synced = len(cats_dict) if ok else 0
+    if return_tab == "laboratorio":
+        return RedirectResponse(
+            url=f"/?tab=laboratorio&lab_sub=amazon&selected_date={selected_date}&synced_cats={count_synced}&synced_store=Amazon",
+            status_code=303,
+        )
+    return RedirectResponse(
+        url=f"/?tab=config&cfg_sub=amazon&selected_date={selected_date}&synced_cats={count_synced}&synced_store=Amazon",
         status_code=303,
     )
 
@@ -1625,9 +1793,12 @@ async def shopee_lab_simulate(
     selected_date: str = Form(...),
     sim_count: int = Form(10),
     cats: list[str] = Form([]),
+    methods: list[str] = Form([]),
 ):
     if cats:
         update_config("shopee_target_categories", ", ".join(cats))
+    if methods:
+        update_config("shopee_search_methods", ",".join(methods))
 
     app_id = os.environ.get("SHOPEE_APP_ID", "")
     app_secret = os.environ.get("SHOPEE_APP_SECRET", "")
@@ -1638,6 +1809,8 @@ async def shopee_lab_simulate(
             max(2, min(30, sim_count)),
             selected_date,
             cats if cats else None,
+            None,
+            methods if methods else None,
         )
         _PORTAL_CACHE["shopee_lab"] = sim_data
 
@@ -1911,15 +2084,28 @@ async def update_parameters(
 @app.post("/update-shopee-config")
 async def update_shopee_config(
     request: Request,
-    shopee_general_pct: str = Form("30"),
+    shopee_min_price: str = Form("15"),
+    shopee_max_price: str = Form("350"),
+    shopee_min_discount: str = Form("10"),
+    shopee_min_commission: str = Form("5"),
     shopee_custom_categories: str = Form(""),
     shopee_blocked_terms: str = Form(""),
     auto_keywords: str = Form(""),
 ):
     form = await request.form()
+    selected_methods = form.getlist("shopee_method_checks")
+    update_config("shopee_search_methods", ",".join(selected_methods))
+    update_config("shopee_min_price", str(max(0, int(float(shopee_min_price or 0)))))
+    update_config("shopee_max_price", str(max(0, int(float(shopee_max_price or 0)))))
     update_config(
-        "shopee_general_pct", str(max(0, min(100, int(shopee_general_pct or 30))))
+        "shopee_min_discount",
+        str(max(0, min(90, int(float(shopee_min_discount or 0))))),
     )
+    update_config(
+        "shopee_min_commission",
+        str(max(0.0, min(50.0, float(shopee_min_commission or 0)))),
+    )
+
     selected_shp_cats = form.getlist("shopee_cat_checks")
     extra_shp_cats = [
         c.strip() for c in shopee_custom_categories.split(",") if c.strip()
@@ -1999,6 +2185,7 @@ async def update_amazon_config(
     amazon_bestsellers_url: str = Form("https://www.amazon.com.br/gp/bestsellers"),
     amazon_deals_url: str = Form("https://www.amazon.com.br/deals"),
     amazon_history_days: str = Form("7"),
+    amazon_auto_expand_diapers: str = Form(None),
     custom_categories: str = Form(""),
 ):
     form = await request.form()
@@ -2009,6 +2196,10 @@ async def update_amazon_config(
     update_config("amazon_bestsellers_url", amazon_bestsellers_url.strip())
     update_config("amazon_deals_url", amazon_deals_url.strip())
     update_config("amazon_history_days", str(max(1, int(amazon_history_days or 7))))
+    update_config(
+        "amazon_auto_expand_diapers",
+        "1" if amazon_auto_expand_diapers == "1" else "0",
+    )
 
     selected_amz = form.getlist("amazon_cat_checks")
     extra_amz = [c.strip() for c in custom_categories.split(",") if c.strip()]
@@ -2285,12 +2476,7 @@ async def add_offer(
             video_status_param = "&video_msg=ok"
         elif extract_video == "1":
             try:
-                from bot import ml_state
-
-                if ml_state.browser:
-                    video_url_found = await api.extract_shopee_video_fast(
-                        ml_state.browser, full_url
-                    )
+                video_url_found = await api.extract_shopee_video_fast(None, full_url)
             except Exception:
                 video_url_found = None
             video_status_param = (

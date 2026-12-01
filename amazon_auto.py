@@ -1,11 +1,14 @@
 """
 Motor de busca automática da Amazon Brasil (Bestsellers + Deals).
-- Deals: 1 request à página configurada → JSON completo filtrado por categoria real
-- Bestsellers: 1 request à página principal + enriquecimento paralelo via /dp/{asin}
-- Simulação (dry-run) para o laboratório
-- Conversão + enfileiramento com detecção real de fallback (link longo vs amzn.to)
+- Coleta anônima via curl_cffi (impersonate="chrome") para evitar HTTP 503
+- Sincronização dinâmica de categorias via /gp/bestsellers
+- Deals: parser direto por "productSearchResponse" (resiliente a /deals e /blackfriday)
+- Bestsellers: busca direta por departamento selecionado (/gp/bestsellers/{slug}) + enriquecimento paralelo
+- Bloqueio automático de produtos indisponíveis/esgotados na coleta, enriquecimento e enfileiramento
+- Simulação (dry-run) para o laboratório e conversão com detecção real de fallback
 """
 
+import html
 import json
 import logging
 import os
@@ -20,7 +23,7 @@ from dotenv import load_dotenv
 
 import amazon_service
 import offer_comparator
-from database import DB_NAME, add_to_queue, get_config
+from database import DB_NAME, add_to_queue, get_config, update_config
 
 load_dotenv()
 
@@ -30,10 +33,6 @@ CUIABA_TZ = timezone(timedelta(hours=-4))
 BESTSELLERS_URL = "https://www.amazon.com.br/gp/bestsellers"
 DEALS_URL = "https://www.amazon.com.br/deals"
 
-# ─────────────────────────────────────────────────────────────────────────
-# Categorias (slug unificado). best=None → só via Deals
-#                                deal=None → só via Bestsellers
-# ─────────────────────────────────────────────────────────────────────────
 AMAZON_CATEGORIES = {
     "eletronicos": {
         "label": "Eletrônicos",
@@ -135,7 +134,6 @@ AMAZON_CATEGORIES = {
 
 DEFAULT_CATEGORIES = "eletronicos, celulares, cozinha, casa, beleza, ferramentas"
 
-# ─── Mapeamento para inferir categoria a partir do próprio produto (Deals) ───
 PRODUCT_TYPE_TO_SLUG = {
     "INCONTINENCE_PROTECTOR": "bebes",
     "SHAMPOO": "beleza",
@@ -237,8 +235,109 @@ DEPT_ID_TO_SLUG = {
 }
 
 
+def _amazon_get(url: str, timeout: int = 25, with_cookie: bool = False):
+    """Usa a sessão anônima pré-aquecida do amazon_service (ou curl_cffi com cookie se solicitado)."""
+    if not with_cookie:
+        return amazon_service.amazon_anon_get(url, timeout=timeout)
+    headers = amazon_service._build_amazon_headers(with_cookie=True)
+    if (
+        getattr(amazon_service, "CFFI_AVAILABLE", False)
+        and amazon_service.cffi_requests
+    ):
+        return amazon_service.cffi_requests.get(
+            url,
+            headers=headers,
+            impersonate="chrome",
+            timeout=timeout,
+            allow_redirects=True,
+        )
+    return requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+
+
+def get_available_amazon_categories() -> dict:
+    """Retorna o dicionário de categorias da Amazon do cache do banco ou fallback estático."""
+    try:
+        cached = get_config("amazon_cached_categories_json")
+        if cached:
+            data = json.loads(cached)
+            if isinstance(data, dict) and data:
+                return data
+    except Exception:
+        pass
+    return AMAZON_CATEGORIES
+
+
+def fetch_dynamic_amazon_categories() -> tuple[dict, bool]:
+    """
+    Busca a árvore oficial de departamentos em /gp/bestsellers via curl_cffi,
+    mescla com os slugs de Deals conhecidos e salva no cache do banco.
+    """
+    try:
+        resp = _amazon_get(BESTSELLERS_URL, timeout=20, with_cookie=False)
+        if resp.status_code != 200:
+            return get_available_amazon_categories(), False
+
+        merged: dict[str, dict] = {k: dict(v) for k, v in AMAZON_CATEGORIES.items()}
+        best_to_unified = {v["best"]: k for k, v in merged.items() if v.get("best")}
+
+        ignored_slugs = {
+            "zgbs",
+            "ref",
+            "bestsellers",
+            "new-releases",
+            "movers-and-shakers",
+        }
+        ignored_labels = {"qualquer departamento", "ver mais", "mais vendidos"}
+
+        found_any = False
+        for m in re.finditer(
+            r'href=["\']/gp/bestsellers/([a-z0-9-]+)(?:/[^"\']*)?["\'][^>]*>\s*([^<]{2,55}?)\s*</a>',
+            resp.text,
+            flags=re.IGNORECASE,
+        ):
+            best_slug = m.group(1).strip().lower()
+            raw_label = re.sub(r"\s+", " ", m.group(2)).strip()
+            if (
+                not best_slug
+                or best_slug in ignored_slugs
+                or not raw_label
+                or raw_label.lower() in ignored_labels
+            ):
+                continue
+
+            found_any = True
+            if best_slug in best_to_unified:
+                u_key = best_to_unified[best_slug]
+                merged[u_key]["label"] = raw_label
+            else:
+                u_key = best_slug.replace("-", "_")
+                if u_key not in merged:
+                    merged[u_key] = {
+                        "label": raw_label,
+                        "best": best_slug,
+                        "deal": None,
+                    }
+
+        if found_any:
+            sorted_cats = dict(
+                sorted(merged.items(), key=lambda kv: kv[1]["label"].lower())
+            )
+            update_config(
+                "amazon_cached_categories_json",
+                json.dumps(sorted_cats, ensure_ascii=False),
+            )
+            update_config(
+                "amazon_categories_updated_at",
+                datetime.now(CUIABA_TZ).strftime("%d/%m/%Y %H:%M"),
+            )
+            return sorted_cats, True
+    except Exception as e:
+        logger.warning(f"⚠️ Erro ao sincronizar categorias da Amazon: {e}")
+
+    return get_available_amazon_categories(), False
+
+
 def _infer_deals_category(product: dict) -> str | None:
-    """Descobre a categoria real do produto a partir do próprio JSON da Amazon."""
     ptype = (product.get("_productType") or "").upper()
     if ptype in PRODUCT_TYPE_TO_SLUG:
         return PRODUCT_TYPE_TO_SLUG[ptype]
@@ -320,11 +419,125 @@ def _parse_bestsellers_card(card_html: str) -> dict | None:
     }
 
 
+def _parse_bestsellers_grid(html_text: str, category_slug: str = "") -> list[dict]:
+    """Extrai os cards da grade /gp/bestsellers/{departamento}."""
+    if not html_text:
+        return []
+
+    matches = list(re.finditer(r'data-asin=["\']([A-Z0-9]{10})["\']', html_text))
+    if not matches:
+        return []
+
+    items: list[dict] = []
+    seen_asins: set[str] = set()
+
+    for idx, m in enumerate(matches):
+        asin = m.group(1).upper()
+        if asin in seen_asins:
+            continue
+        seen_asins.add(asin)
+
+        start = m.start()
+        end = (
+            min(matches[idx + 1].start(), start + 6500)
+            if idx + 1 < len(matches)
+            else min(len(html_text), start + 6500)
+        )
+        chunk = html_text[start:end]
+
+        # 1. Título (novo layout line-clamp, antigo truncate ou alt da imagem)
+        title = None
+        m_title = re.search(
+            r'class=["\'][^"\']*(?:p13n-sc-css-line-clamp-\d+|p13n-sc-truncate)[^"\']*["\'][^>]*>(.*?)</(?:div|span)>',
+            chunk,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if m_title:
+            title = html.unescape(re.sub(r"<[^>]+>", "", m_title.group(1))).strip()
+
+        if not title:
+            m_alt = re.search(
+                r'<img[^>]*\balt=["\']([^"\']{6,})["\']',
+                chunk,
+                flags=re.IGNORECASE,
+            )
+            if m_alt:
+                title = html.unescape(m_alt.group(1)).strip()
+
+        if not title:
+            continue
+
+        # 2. Preço (cards sem preço na grade normalmente estão esgotados)
+        current_price = None
+        m_price = re.search(
+            r'class=["\'][^"\']*p13n-sc-price[^"\']*["\'][^>]*>[^R]*R\$[\s\xa0]*([\d.,]+)',
+            chunk,
+            flags=re.DOTALL | re.IGNORECASE,
+        ) or re.search(
+            r"R\$[\s\xa0]*(\d{1,3}(?:\.\d{3})*,\d{2})",
+            chunk,
+        )
+        if m_price:
+            current_price = amazon_service._parse_brl_float(m_price.group(1))
+
+        if current_price is None:
+            continue
+
+        # 3. Imagem principal do card
+        image_url = None
+        m_img = re.search(
+            r'<img[^>]*\bsrc=["\'](https://m\.media-amazon\.com/images/I/[^"\']+)["\']',
+            chunk,
+            flags=re.IGNORECASE,
+        ) or re.search(
+            r'<img[^>]*\bsrc=["\'](https://[^"\']+)["\']',
+            chunk,
+            flags=re.IGNORECASE,
+        )
+        if m_img:
+            image_url = html.unescape(m_img.group(1)).strip()
+
+        # 4. Avaliação e quantidade de reviews
+        rating = None
+        m_rat = re.search(r"(\d[.,]\d)\s+de\s+5\s+estrelas", chunk, flags=re.IGNORECASE)
+        if m_rat:
+            try:
+                rating = float(m_rat.group(1).replace(",", "."))
+            except Exception:
+                pass
+
+        reviews = 0
+        m_rev = re.search(
+            r'class=["\']a-size-small["\'][^>]*>\s*([\d.]+)\s*</span>',
+            chunk,
+            flags=re.IGNORECASE,
+        )
+        if m_rev:
+            try:
+                reviews = int(m_rev.group(1).replace(".", ""))
+            except Exception:
+                pass
+
+        items.append(
+            {
+                "asin": asin,
+                "title": title,
+                "product_url": f"https://www.amazon.com.br/dp/{asin}",
+                "image_url": image_url,
+                "current_price": current_price,
+                "original_price": None,
+                "discount_pct": None,
+                "rating": rating,
+                "reviews": reviews,
+                "source": "bestsellers",
+                "category_slug": category_slug,
+            }
+        )
+
+    return items
+
+
 def _parse_bestsellers_carousels(html_text: str) -> dict[str, list[dict]]:
-    """
-    Retorna {slug_categoria: [cards]}
-    Detecta carrosséis via data-reftagprefix="zg_bs_c_{slug}"
-    """
     result: dict[str, list[dict]] = {}
     for m in re.finditer(r'data-reftagprefix="zg_bs_c_([a-z0-9-]+)"', html_text):
         slug = m.group(1)
@@ -345,20 +558,23 @@ def _parse_bestsellers_carousels(html_text: str) -> dict[str, list[dict]]:
 
 
 def _parse_deals_json(html_text: str) -> list[dict]:
-    """Extrai productSearchResponse.products + metadados de categoria."""
-    marker = "assets.mountWidget('slot-7', "
-    idx = html_text.find(marker)
-    if idx == -1:
-        return []
-    start = idx + len(marker)
-    try:
-        decoder = json.JSONDecoder()
-        data, _ = decoder.raw_decode(html_text, start)
-    except Exception as e:
-        logger.warning(f"Falha parse JSON deals: {e}")
-        return []
+    """Extrai productSearchResponse.products independente do número do slot (/deals ou /blackfriday)."""
+    decoder = json.JSONDecoder()
+    products = []
 
-    products = data.get("productSearchResponse", {}).get("products", [])
+    for m in re.finditer(r'"productSearchResponse"\s*:\s*\{', html_text):
+        start = html_text.find("{", m.start())
+        if start == -1:
+            continue
+        try:
+            psr, _ = decoder.raw_decode(html_text, start)
+            cand_prods = psr.get("products", []) if isinstance(psr, dict) else []
+            if cand_prods:
+                products = cand_prods
+                break
+        except Exception as e:
+            logger.warning(f"Falha parse JSON deals: {e}")
+
     out = []
     for p in products:
         asin = p.get("asin")
@@ -378,6 +594,9 @@ def _parse_deals_json(html_text: str) -> list[dict]:
         current_price = float(cur) if cur else None
         original_price = float(orig) if orig else None
 
+        if current_price is None:
+            continue
+
         disc_frags = (
             p.get("dealBadge", {})
             .get("label", {})
@@ -386,9 +605,9 @@ def _parse_deals_json(html_text: str) -> list[dict]:
         )
         discount_pct = None
         for frag in disc_frags:
-            m = re.search(r"(\d+)%", frag.get("text", ""))
-            if m:
-                discount_pct = int(m.group(1))
+            m_d = re.search(r"(\d+)%", frag.get("text", ""))
+            if m_d:
+                discount_pct = int(m_d.group(1))
                 break
 
         reviews_block = p.get("customerReviews", {})
@@ -410,6 +629,7 @@ def _parse_deals_json(html_text: str) -> list[dict]:
                 "title": p.get("title"),
                 "image_url": image_url,
                 "current_price": current_price,
+                "regular_price": current_price,
                 "original_price": original_price,
                 "discount_pct": discount_pct,
                 "rating": rating,
@@ -427,49 +647,79 @@ def _parse_deals_json(html_text: str) -> list[dict]:
 # Coleta
 # ─────────────────────────────────────────────────────────────────────────
 def fetch_bestsellers_candidates(selected_slugs: list[str]) -> list[dict]:
-    headers = amazon_service._build_amazon_headers(with_cookie=True)
-    url = get_config("amazon_bestsellers_url") or BESTSELLERS_URL
+    available_cats = get_available_amazon_categories()
+    base_url = (get_config("amazon_bestsellers_url") or BESTSELLERS_URL).rstrip("/")
+
+    target_pairs: list[tuple[str, str]] = []
+    for s in selected_slugs or []:
+        s_low = s.strip().lower()
+        meta = available_cats.get(s_low)
+        if meta and meta.get("best"):
+            target_pairs.append((s_low, meta["best"]))
+
+    out: list[dict] = []
+    seen_asins: set[str] = set()
+
+    if target_pairs:
+        picked_pairs = random.sample(target_pairs, k=min(4, len(target_pairs)))
+
+        def _fetch_dept(pair: tuple[str, str]) -> list[dict]:
+            unified_slug, best_slug = pair
+            dept_url = f"{base_url}/{best_slug}"
+            try:
+                resp = _amazon_get(dept_url, timeout=20, with_cookie=False)
+                if resp.status_code != 200:
+                    return []
+                cards = _parse_bestsellers_grid(resp.text)
+                for c in cards:
+                    c["category_slug"] = unified_slug
+                    c["source"] = "bestsellers"
+                return cards
+            except Exception as e:
+                logger.warning(f"Bestsellers ({dept_url}) falhou: {e}")
+                return []
+
+        with ThreadPoolExecutor(max_workers=min(4, len(picked_pairs))) as ex:
+            for cards in ex.map(_fetch_dept, picked_pairs):
+                for c in cards:
+                    if c["asin"] not in seen_asins:
+                        seen_asins.add(c["asin"])
+                        out.append(c)
+        if out:
+            return out
+
     try:
-        resp = requests.get(url, headers=headers, timeout=25)
+        resp = _amazon_get(base_url, timeout=25, with_cookie=False)
         resp.raise_for_status()
     except Exception as e:
         logger.error(f"Bestsellers fetch falhou: {e}")
         return []
 
     by_cat = _parse_bestsellers_carousels(resp.text)
-    out = []
-    best_slugs = {
-        AMAZON_CATEGORIES[s]["best"]
-        for s in selected_slugs
-        if s in AMAZON_CATEGORIES and AMAZON_CATEGORIES[s]["best"]
-    }
+    best_slugs = {b for _, b in target_pairs}
     for slug, cards in by_cat.items():
-        if slug not in best_slugs:
+        if best_slugs and slug not in best_slugs:
             continue
         unified = next(
-            (k for k, v in AMAZON_CATEGORIES.items() if v["best"] == slug),
+            (k for k, v in available_cats.items() if v.get("best") == slug),
             slug,
         )
         for c in cards:
-            c["category_slug"] = unified
-            c["source"] = "bestsellers"
-            out.append(c)
+            if c["asin"] not in seen_asins:
+                seen_asins.add(c["asin"])
+                c["category_slug"] = unified
+                c["source"] = "bestsellers"
+                out.append(c)
     return out
 
 
 def fetch_deals_candidates(selected_slugs: list[str]) -> list[dict]:
-    """
-    Busca Deals UMA ÚNICA VEZ e filtra localmente pela categoria real do produto.
-    Se a URL configurada (ex: /blackfriday fora de época) não trouxer o slot-7,
-    tenta automaticamente a URL oficial /deals como fallback!
-    """
-    headers = amazon_service._build_amazon_headers(with_cookie=True)
     url = get_config("amazon_deals_url") or DEALS_URL
     raw = []
 
     for candidate_url in dict.fromkeys([url, DEALS_URL]):
         try:
-            resp = requests.get(candidate_url, headers=headers, timeout=25)
+            resp = _amazon_get(candidate_url, timeout=25, with_cookie=False)
             if resp.status_code == 200:
                 raw = _parse_deals_json(resp.text)
                 if raw:
@@ -501,29 +751,44 @@ def fetch_deals_candidates(selected_slugs: list[str]) -> list[dict]:
 
 
 def enrich_bestsellers(candidates: list[dict], max_workers: int = 5) -> list[dict]:
-    """Preenche original_price, discount_pct, installments via /dp/{asin}."""
+    """Preenche preços completos, Programe e Poupe e descarta itens indisponíveis via /dp/{asin}."""
 
     def _enrich_one(c: dict) -> dict:
         try:
-            headers = amazon_service._build_amazon_headers(with_cookie=True)
-            resp = requests.get(c["product_url"], headers=headers, timeout=15)
-            if (
-                resp.status_code == 200
-                and "api-services-support@amazon.com" not in resp.text
+            resp = _amazon_get(c["product_url"], timeout=15, with_cookie=False)
+            if resp.status_code == 200 and not amazon_service._is_amazon_captcha_page(
+                resp.text
             ):
                 info = amazon_service.scrape_amazon_product_html(
                     resp.text, asin=c["asin"]
                 )
-                if info.get("current_price"):
-                    c["current_price"] = info["current_price"]
+                if (
+                    not info.get("is_available", True)
+                    or info.get("current_price") is None
+                ):
+                    c["unavailable"] = True
+                    return c
+
+                c["current_price"] = info["current_price"]
+                if info.get("regular_price") is not None:
+                    c["regular_price"] = info["regular_price"]
+                if info.get("sns_price") is not None:
+                    c["sns_price"] = info["sns_price"]
+                c["has_sns"] = info.get("has_sns", False)
                 if info.get("original_price"):
                     c["original_price"] = info["original_price"]
                 if info.get("discount_pct"):
                     c["discount_pct"] = info["discount_pct"]
                 if info.get("installments_text"):
                     c["installments_text"] = info["installments_text"]
+                if info.get("coupon_badge"):
+                    c["coupon_badge"] = info["coupon_badge"]
                 if info.get("image_url"):
                     c["image_url"] = info["image_url"]
+                if info.get("unit_price_str"):
+                    c["unit_price_str"] = info["unit_price_str"]
+                if info.get("units"):
+                    c["units"] = info["units"]
         except Exception as e:
             logger.debug(f"Enrich {c['asin']} falhou: {e}")
         return c
@@ -536,7 +801,11 @@ def enrich_bestsellers(candidates: list[dict], max_workers: int = 5) -> list[dic
                 enriched.append(f.result())
             except Exception:
                 pass
-    return enriched
+    return [
+        c
+        for c in enriched
+        if not c.get("unavailable") and c.get("current_price") is not None
+    ]
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -565,8 +834,10 @@ def simulate_amazon_offers_selection(
     deals_raw = fetch_deals_candidates(selected_categories)
     best_raw = fetch_bestsellers_candidates(selected_categories)
 
+    # Enriquecemos apenas uma amostra aleatória de até 16 itens para manter a simulação rápida
     if best_raw:
-        best_raw = enrich_bestsellers(best_raw)
+        sample_best = random.sample(best_raw, k=16) if len(best_raw) > 16 else best_raw
+        best_raw = enrich_bestsellers(sample_best)
 
     accepted_cats: dict[str, int] = {}
     for c in deals_raw + best_raw:
@@ -610,9 +881,15 @@ def simulate_amazon_offers_selection(
                 {
                     "title": item["title"],
                     "current_price": item["current_price"],
+                    "regular_price": item.get("regular_price"),
+                    "sns_price": item.get("sns_price"),
+                    "has_sns": item.get("has_sns", False),
                     "original_price": item.get("original_price"),
                     "discount_pct": item.get("discount_pct"),
                     "installments_text": item.get("installments_text"),
+                    "coupon_badge": item.get("coupon_badge"),
+                    "unit_price_str": item.get("unit_price_str"),
+                    "units": item.get("units"),
                     "affiliate_url": "https://www.amazon.com.br/dp/PREVIA_SIMULACAO",
                 }
             )
@@ -666,11 +943,6 @@ def convert_and_enqueue_amazon_item(
     fallback_data: dict | None = None,
     priority: int = 0,
 ) -> bool:
-    """
-    Converte um ASIN em oferta (SiteStripe → link curto) e enfileira.
-    Se o SiteStripe falhar, cai para link longo com tag e registra o ASIN em `_last_fallbacks`.
-    Se o parser não trouxer preço, mescla com `fallback_data` (dados do lab).
-    """
     global _last_fallbacks
     product_url = f"https://www.amazon.com.br/dp/{asin}"
 
@@ -680,15 +952,24 @@ def convert_and_enqueue_amazon_item(
         logger.error(f"_build_amazon_offer_sync falhou para {asin}: {e}")
         offer = None
 
-    # ─── Caso 1: Falha total ao montar dict `offer` → fallback completo ───
+    if offer and not offer.get("is_available", True):
+        logger.info(f"⏭️ Produto Amazon indisponível ignorado: {asin}")
+        return False
+
     if not offer or not offer.get("affiliate_url"):
+        base = fallback_data or {}
+        if base.get("current_price") is None:
+            logger.info(f"⏭️ Produto Amazon sem preço/indisponível ignorado: {asin}")
+            return False
         partner_tag = amazon_service.get_partner_tag()
         fallback_url = f"https://www.amazon.com.br/dp/{asin}?tag={partner_tag}"
-        base = fallback_data or {}
         msg = amazon_service.format_product_message(
             {
                 "title": base.get("title", f"Produto Amazon ({asin})"),
                 "current_price": base.get("current_price"),
+                "regular_price": base.get("regular_price"),
+                "sns_price": base.get("sns_price"),
+                "has_sns": base.get("has_sns", False),
                 "original_price": base.get("original_price"),
                 "discount_pct": base.get("discount_pct"),
                 "installments_text": base.get("installments_text"),
@@ -709,12 +990,13 @@ def convert_and_enqueue_amazon_item(
         _last_fallbacks.append(asin)
         return True
 
-    # ─── Caso 2: Mescla com fallback_data se algum dado da página veio vazio ───
     if fallback_data:
         merged_fields = []
         for field in (
             "title",
             "current_price",
+            "regular_price",
+            "sns_price",
             "original_price",
             "discount_pct",
             "installments_text",
@@ -730,12 +1012,9 @@ def convert_and_enqueue_amazon_item(
             )
 
     if offer.get("current_price") is None:
-        logger.warning(
-            f"⚠️ Amazon {asin}: sem current_price mesmo após merge. "
-            f"title={offer.get('title')!r}"
-        )
+        logger.info(f"⏭️ Produto Amazon sem preço ignorado antes de enfileirar: {asin}")
+        return False
 
-    # ─── Verifica se o link gerado foi realmente encurtado (amzn.to) ou caiu em link longo ───
     if not amazon_service.is_short_amazon_link(offer.get("affiliate_url")):
         _last_fallbacks.append(asin)
         category_name = f"{category_name} (fallback)"
@@ -757,7 +1036,6 @@ def convert_and_enqueue_amazon_item(
 def generate_amazon_auto_offers_to_queue(
     count: int = 10, target_date: str | None = None
 ) -> dict:
-    """Chamado pelo orquestrador e/ou auto-refill. Retorna {'added': int, 'fallbacks': [...]}"""
     clear_last_fallbacks()
 
     if not target_date:
@@ -766,6 +1044,7 @@ def generate_amazon_auto_offers_to_queue(
     if get_config("amazon_auto_enabled") != "1":
         return {"added": 0, "fallbacks": []}
 
+    available_cats = get_available_amazon_categories()
     sim = simulate_amazon_offers_selection(count=count + 3)
     added = 0
     for cand in sim["items"]:
@@ -774,7 +1053,7 @@ def generate_amazon_auto_offers_to_queue(
         ok = convert_and_enqueue_amazon_item(
             asin=cand["asin"],
             target_date=target_date,
-            category_name=f"Amazon: {AMAZON_CATEGORIES.get(cand['category_slug'], {}).get('label', 'Geral')}",
+            category_name=f"Amazon: {available_cats.get(cand['category_slug'], {}).get('label', 'Geral')}",
             fallback_data=cand,
             priority=0,
         )

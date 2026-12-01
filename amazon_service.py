@@ -1,9 +1,10 @@
 """
 Serviço completo da Amazon Brasil (Amazon Associados).
 - Suporte total a amzn.to, a.co e link.amazon
-- Detecção de preço 'Programe e Poupe' (Subscribe & Save)
-- Extração blindada da imagem principal (#landingImage)
-- Formatação Curta Escaneável (5 linhas) e Multi-Variação (M / G / XG / XXG)
+- Sessão anônima com auto-clique no botão "Continuar comprando" (validateCaptcha)
+- Parser blindado de preço compra única + 'Programe e Poupe' (Subscribe & Save)
+- Expansão automática de variações de tamanho para Fraldas (P / M / G / XG / XXG)
+- Formatação De/Por + Programe e Poupe + % OFF e Multi-Variação
 """
 
 import asyncio
@@ -12,13 +13,16 @@ import json
 import logging
 import os
 import re
+import threading
+import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from dotenv import load_dotenv
 from ai_copy_service import clean_product_title, prepend_ai_hook_to_message
+from database import get_config
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -46,6 +50,10 @@ AMAZON_URL_PATTERN = (
 )
 
 SHORTENER_DOMAINS = ("amzn.to", "a.co", "link.amazon")
+DIAPER_SIZE_ORDER = ["RN", "P", "M", "G", "XG", "XXG", "XXXG"]
+
+_ANON_SESSION_LOCK = threading.Lock()
+_ANON_SESSION = None
 
 
 def get_partner_tag() -> str:
@@ -82,6 +90,101 @@ def _build_amazon_headers(with_cookie: bool = True) -> dict:
         if cookie:
             headers["Cookie"] = cookie
     return headers
+
+
+def _is_amazon_captcha_page(html_text: str) -> bool:
+    if not html_text:
+        return True
+    if len(html_text) > 50000:
+        return False
+    low = html_text.lower()
+    return (
+        "api-services-support@amazon.com" in low
+        or "validatecaptcha" in low
+        or "clique no botão abaixo para continuar comprando" in low
+    )
+
+
+def _get_anon_session(force_reset: bool = False):
+    global _ANON_SESSION
+    with _ANON_SESSION_LOCK:
+        if force_reset or _ANON_SESSION is None:
+            if CFFI_AVAILABLE:
+                _ANON_SESSION = cffi_requests.Session(impersonate="chrome")
+            else:
+                _ANON_SESSION = requests.Session()
+        return _ANON_SESSION
+
+
+def _submit_continue_shopping_form(
+    sess, html_text: str, referer_url: str, headers: dict
+) -> bool:
+    """Simula o clique no botão 'Continuar comprando' da Amazon para gravar x-amz-captcha-1/2."""
+    m_form = re.search(
+        r'<form[^>]*action=["\']([^"\']+)["\'][^>]*>(.*?)</form>',
+        html_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if not m_form:
+        return False
+
+    action = html.unescape(m_form.group(1))
+    form_html = m_form.group(2)
+    params = {}
+    for m_in in re.finditer(r"<input[^>]+>", form_html, flags=re.IGNORECASE):
+        tag = m_in.group(0)
+        m_n = re.search(r'name=["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+        m_v = re.search(r'value=["\']([^"\']*)["\']', tag, flags=re.IGNORECASE)
+        if m_n:
+            params[html.unescape(m_n.group(1))] = (
+                html.unescape(m_v.group(1)) if m_v else ""
+            )
+
+    submit_url = urljoin("https://www.amazon.com.br/", action)
+    try:
+        sess.get(
+            submit_url,
+            params=params,
+            headers={**headers, "Referer": referer_url},
+            timeout=15,
+            allow_redirects=True,
+        )
+        return True
+    except Exception as e:
+        logger.debug(f"Falha ao enviar form Continuar Comprando: {e}")
+        return False
+
+
+def amazon_anon_get(url: str, timeout: int = 15, retry_on_captcha: bool = True):
+    """
+    Faz GET anônimo usando sessão compartilhada; se cair na tela
+    'Continuar comprando', envia o formulário automaticamente e refaz o GET.
+    """
+    sess = _get_anon_session()
+    headers = _build_amazon_headers(with_cookie=False)
+    resp = sess.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+
+    if retry_on_captcha and _is_amazon_captcha_page(resp.text):
+        with _ANON_SESSION_LOCK:
+            clicked = _submit_continue_shopping_form(sess, resp.text, url, headers)
+        if clicked:
+            resp = sess.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        if _is_amazon_captcha_page(resp.text):
+            logger.info(
+                f"🔄 Sessão anônima Amazon ainda bloqueada ({url}); recriando sessão..."
+            )
+            sess = _get_anon_session(force_reset=True)
+            resp = sess.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+            if _is_amazon_captcha_page(resp.text):
+                with _ANON_SESSION_LOCK:
+                    if _submit_continue_shopping_form(sess, resp.text, url, headers):
+                        resp = sess.get(
+                            url,
+                            headers=headers,
+                            timeout=timeout,
+                            allow_redirects=True,
+                        )
+    return resp
 
 
 def extract_asin(url: str) -> str | None:
@@ -227,7 +330,11 @@ def generate_sitestripe_short_link(long_tagged_url: str, tag: str | None = None)
         else:
             resp = requests.get(api_url, headers=headers, timeout=12)
 
-        if resp.status_code == 200:
+        if "/ap/signin" in str(resp.url):
+            logger.warning(
+                "⚠️ SiteStripe redirecionou para login (/ap/signin): AMAZON_COOKIE expirado! Rode curl_amazon_to_env.py."
+            )
+        elif resp.status_code == 200:
             text_body = resp.text.strip()
             data = resp.json() if text_body.startswith("{") else {}
             short_url = data.get("shortUrl") or data.get("short_url") or data.get("url")
@@ -269,6 +376,115 @@ def _parse_brl_float(raw_str: str | None) -> float | None:
         return float(val_str)
     except Exception:
         return None
+
+
+def _is_diaper_product(title: str | None) -> bool:
+    if not title:
+        return False
+    return "fralda" in title.lower()
+
+
+def _normalize_diaper_size(raw_text: str) -> str | None:
+    if not raw_text:
+        return None
+    nfkd = unicodedata.normalize("NFKD", raw_text)
+    clean = "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
+
+    if re.search(r"\b(?:xxxg|3xl)\b", clean):
+        return "XXXG"
+    if re.search(r"\b(?:xxg|2xl|xxl)\b", clean):
+        return "XXG"
+    if re.search(r"\b(?:sxg|xg|xl|eg)\b", clean):
+        return "XG"
+    if re.search(r"recem[\s-]*nascid|\brn\b|\bnb\b", clean):
+        return "RN"
+    if re.search(r"\b(?:tamanho\s+)?[gl]\b", clean):
+        return "G"
+    if re.search(r"\b(?:tamanho\s+)?m\b", clean):
+        return "M"
+    if re.search(r"\b(?:tamanho\s+)?[ps]\b", clean):
+        return "P"
+    return None
+
+
+def _extract_diaper_sibling_asins(
+    html_text: str, anchor_asin: str, anchor_units: int | None = None
+) -> list[dict]:
+    m = re.search(r'"dimensionValuesDisplayData"\s*:\s*(\{)', html_text)
+    if not m:
+        return []
+    try:
+        dim_map, _ = json.JSONDecoder().raw_decode(html_text, m.start(1))
+    except Exception:
+        return []
+
+    if not isinstance(dim_map, dict) or len(dim_map) < 2:
+        return []
+
+    parsed_by_size: dict[str, list[dict]] = {}
+    anchor_size: str | None = None
+    anchor_parsed_units = anchor_units
+
+    for asin_k, vals in dim_map.items():
+        if not isinstance(vals, list) or not vals:
+            continue
+        joined = " ".join(str(v) for v in vals)
+        size = _normalize_diaper_size(joined)
+        if not size:
+            continue
+
+        units = None
+        for v in vals:
+            v_str = str(v).strip()
+            if re.fullmatch(r"\d+(?:\.0+)?", v_str):
+                u_val = int(float(v_str))
+                if 2 <= u_val <= 2000:
+                    units = u_val
+                    break
+        if units is None:
+            m_u = re.search(r"\b(\d{2,4})\b", joined)
+            if m_u:
+                u_val = int(m_u.group(1))
+                if 2 <= u_val <= 2000:
+                    units = u_val
+
+        entry = {"asin": asin_k.upper(), "size": size, "units": units or 0}
+        parsed_by_size.setdefault(size, []).append(entry)
+
+        if asin_k.upper() == anchor_asin.upper():
+            anchor_size = size
+            if units:
+                anchor_parsed_units = units
+
+    if len(parsed_by_size) < 2:
+        return []
+
+    prefer_max = True
+    if anchor_size and anchor_size in parsed_by_size and anchor_parsed_units:
+        max_anchor_u = max(e["units"] for e in parsed_by_size[anchor_size])
+        if max_anchor_u > 0 and anchor_parsed_units < (max_anchor_u * 0.7):
+            prefer_max = False
+
+    selected: list[dict] = []
+    for sz in DIAPER_SIZE_ORDER:
+        entries = parsed_by_size.get(sz)
+        if not entries:
+            continue
+        anchor_match = next(
+            (e for e in entries if e["asin"] == anchor_asin.upper()), None
+        )
+        if anchor_match:
+            selected.append(anchor_match)
+            continue
+
+        if prefer_max:
+            best = max(entries, key=lambda e: e["units"])
+        else:
+            valid_u = [e for e in entries if e["units"] > 0]
+            best = min(valid_u, key=lambda e: e["units"]) if valid_u else entries[0]
+        selected.append(best)
+
+    return selected
 
 
 def extract_variant_and_units(title: str, price: float | None = None) -> dict:
@@ -410,6 +626,7 @@ def scrape_amazon_product_html(html_text: str, asin: str | None = None) -> dict:
     )
     price_search_area = core_block_match.group(1) if core_block_match else html_text
 
+    # 3a. Atributo oficial price-to-pay no buybox
     m_csa_price = re.search(
         r'data-csa-c-price-to-pay=["\']([\d.]+)["\']',
         price_search_area,
@@ -421,15 +638,7 @@ def scrape_amazon_product_html(html_text: str, asin: str | None = None) -> dict:
         except Exception:
             pass
 
-    if regular_price is None:
-        m_pay = re.search(
-            r'class=["\'][^"\']*(?:priceToPay|apexPriceToPay|apex-pricetopay-value)[^"\']*["\'].*?<span[^>]*class=["\']a-offscreen["\'][^>]*>\s*R\$\s*([\d.,]+)\s*</span>',
-            price_search_area,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-        if m_pay:
-            regular_price = _parse_brl_float(m_pay.group(1))
-
+    # 3b. Campo oculto oficial do buybox (imune a layouts de Black Friday / Pix)
     if regular_price is None:
         m_vis = re.search(
             r'name=["\']items\[0\.base\]\[customerVisiblePrice\]\[amount\]["\'][^>]*value=["\']([\d.]+)["\']',
@@ -442,6 +651,34 @@ def scrape_amazon_product_html(html_text: str, asin: str | None = None) -> dict:
             except Exception:
                 pass
 
+    # 3c. Container priceToPay (restrito ao próprio bloco, sem invadir basisPrice)
+    if regular_price is None:
+        m_pay_block = re.search(
+            r'class=["\'][^"\']*(?:priceToPay|apexPriceToPay|apex-pricetopay-value)[^"\']*["\'][^>]*>(.{0,450}?</span>\s*</span>)',
+            price_search_area,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        if m_pay_block:
+            pay_chunk = m_pay_block.group(1)
+            m_wf_pay = re.search(
+                r'class=["\']a-price-whole["\'][^>]*>([\d.]+)(?:<span[^>]*>,</span>)?<.*?class=["\']a-price-fraction["\'][^>]*>(\d{2})<',
+                pay_chunk,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            if m_wf_pay:
+                regular_price = _parse_brl_float(
+                    f"{m_wf_pay.group(1)},{m_wf_pay.group(2)}"
+                )
+            else:
+                m_off_pay = re.search(
+                    r'<span[^>]*class=["\']a-offscreen["\'][^>]*>\s*R\$\s*([\d.,]+)\s*</span>',
+                    pay_chunk,
+                    flags=re.IGNORECASE,
+                )
+                if m_off_pay:
+                    regular_price = _parse_brl_float(m_off_pay.group(1))
+
+    # 3d. Fallback final: primeiro a-price-whole/fraction no bloco de preço
     if regular_price is None:
         m_wf = re.search(
             r'class=["\']a-price-whole["\'][^>]*>([\d.]+)(?:<span[^>]*>,</span>)?<.*?class=["\']a-price-fraction["\'][^>]*>(\d{2})<',
@@ -489,10 +726,19 @@ def scrape_amazon_product_html(html_text: str, asin: str | None = None) -> dict:
     if m_inst:
         installments_text = " ".join(html.unescape(m_inst.group(1)).split())
 
-    # 7. Cupom de Página na Amazon
+    # 7. Cupom de Página na Amazon (restrito ao buybox/bloco de preço)
+    coupon_area = price_search_area
+    m_promo_div = re.search(
+        r'id=["\'](?:promoPriceBlockMessage_feature_div|couponFeature_feature_div|vpcButton)["\'](.*?)(?:</div>\s*</div>|$)',
+        html_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if m_promo_div:
+        coupon_area = f"{price_search_area}\n{m_promo_div.group(1)}"
+
     m_cup = re.search(
         r"(?:Aplicar\s+cupom\s+de\s+[\d.,]+%|cupom\s+de\s+R\$\s*[\d.,]+|cupom\s+de\s+\d+%)",
-        html_text,
+        coupon_area,
         flags=re.IGNORECASE,
     )
     if m_cup:
@@ -561,6 +807,52 @@ def scrape_amazon_product_html(html_text: str, asin: str | None = None) -> dict:
 
     variant_info = extract_variant_and_units(title or "", current_price)
 
+    # 9. Verificação de disponibilidade / estoque (isolada no buybox e #availability)
+    is_available = True
+    m_avail = re.search(
+        r'id=["\']availability["\'][^>]*>(.*?)</div>',
+        html_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    avail_text = (
+        html.unescape(re.sub(r"<[^>]+>", " ", m_avail.group(1))).strip().lower()
+        if m_avail
+        else ""
+    )
+
+    out_of_stock_phrases = (
+        "não disponível",
+        "nao disponivel",
+        "atualmente indisponível",
+        "indisponível no momento",
+        "temporariamente fora de estoque",
+        "sem estoque",
+        "esgotado",
+        "currently unavailable",
+        "out of stock",
+    )
+    has_out_of_stock_div = bool(
+        re.search(
+            r'id=["\'](?:outOfStock|outOfStockBuyBox_feature_div)["\']',
+            html_text,
+            flags=re.IGNORECASE,
+        )
+    )
+    has_buy_btn = bool(
+        re.search(
+            r'id=["\'](?:add-to-cart-button|buy-now-button|rcx-subscribe-submit-button-announce)["\']',
+            html_text,
+            flags=re.IGNORECASE,
+        )
+    )
+
+    if any(p in avail_text for p in out_of_stock_phrases):
+        is_available = False
+    elif has_out_of_stock_div and not has_buy_btn:
+        is_available = False
+    elif current_price is None and not has_buy_btn:
+        is_available = False
+
     return {
         "asin": asin,
         "title": title,
@@ -573,40 +865,60 @@ def scrape_amazon_product_html(html_text: str, asin: str | None = None) -> dict:
         "installments_text": installments_text,
         "coupon_badge": coupon_badge,
         "image_url": image_url,
+        "is_available": is_available,
         **variant_info,
     }
 
 
-def _build_amazon_offer_sync(raw_url: str) -> dict:
+def _build_amazon_offer_sync(raw_url: str, expand_variants: bool | None = None) -> dict:
     resolved_url = resolve_amazon_url(raw_url)
     long_tagged_url, asin = build_tagged_long_url(resolved_url)
     affiliate_url = generate_sitestripe_short_link(long_tagged_url)
 
     fetch_target = f"https://www.amazon.com.br/dp/{asin}" if asin else resolved_url
     info = {}
-    try:
-        if CFFI_AVAILABLE:
-            resp = cffi_requests.get(
-                fetch_target,
-                headers=_build_amazon_headers(with_cookie=True),
-                impersonate="chrome",
-                timeout=15,
-            )
-        else:
-            resp = requests.get(
-                fetch_target,
-                headers=_build_amazon_headers(with_cookie=True),
-                timeout=15,
-            )
-        if (
-            resp.status_code == 200
-            and "api-services-support@amazon.com" not in resp.text
-        ):
-            info = scrape_amazon_product_html(resp.text, asin=asin)
-    except Exception as e:
-        logger.warning(f"Aviso ao ler HTML do produto na Amazon ({fetch_target}): {e}")
+    html_text = ""
 
-    return {
+    for mode in ("anon", "cookie"):
+        try:
+            if mode == "anon":
+                resp = amazon_anon_get(fetch_target, timeout=15)
+            else:
+                headers_dp = _build_amazon_headers(with_cookie=True)
+                if CFFI_AVAILABLE:
+                    resp = cffi_requests.get(
+                        fetch_target,
+                        headers=headers_dp,
+                        impersonate="chrome",
+                        timeout=15,
+                    )
+                else:
+                    resp = requests.get(
+                        fetch_target,
+                        headers=headers_dp,
+                        timeout=15,
+                    )
+
+            is_blocked = _is_amazon_captcha_page(resp.text)
+            if resp.status_code == 200 and not is_blocked:
+                parsed = scrape_amazon_product_html(resp.text, asin=asin)
+                if parsed.get("title") or parsed.get("current_price") is not None:
+                    html_text = resp.text
+                    info = parsed
+                    break
+                logger.warning(
+                    f"⚠️ Amazon HTML sem título/preço (modo={mode}, len={len(resp.text)}): {fetch_target}"
+                )
+            else:
+                logger.warning(
+                    f"⚠️ Amazon fetch bloqueado/erro (modo={mode}, HTTP {resp.status_code}, captcha={is_blocked}): {fetch_target}"
+                )
+        except Exception as e:
+            logger.warning(
+                f"⚠️ Aviso ao ler HTML do produto na Amazon (modo={mode}, {fetch_target}): {e}"
+            )
+
+    offer = {
         "asin": asin,
         "product_url": fetch_target,
         "affiliate_url": affiliate_url,
@@ -621,13 +933,86 @@ def _build_amazon_offer_sync(raw_url: str) -> dict:
         "installments_text": info.get("installments_text"),
         "coupon_badge": info.get("coupon_badge"),
         "image_url": info.get("image_url"),
+        "is_available": info.get("is_available", True),
         "size": info.get("size"),
         "units": info.get("units"),
         "unit_price": info.get("unit_price"),
         "unit_price_str": info.get("unit_price_str"),
         "label_short": info.get("label_short"),
         "summary_line": info.get("summary_line"),
+        "variants": [],
     }
+
+    # Expansão automática de tamanhos (somente fraldas, se o parâmetro estiver marcado)
+    should_expand = (
+        expand_variants
+        if expand_variants is not None
+        else (get_config("amazon_auto_expand_diapers") == "1")
+    )
+    if (
+        should_expand
+        and asin
+        and html_text
+        and _is_diaper_product(offer.get("title"))
+        and offer.get("current_price") is not None
+    ):
+        siblings = _extract_diaper_sibling_asins(
+            html_text, anchor_asin=asin, anchor_units=offer.get("units")
+        )
+        other_asins = [s for s in siblings if s["asin"] != asin.upper()]
+        if other_asins:
+            logger.info(
+                f"🧷 Fralda detectada ({asin}): expandindo +{len(other_asins)} tamanho(s) automaticamente..."
+            )
+            fetched_map: dict[str, dict] = {asin.upper(): offer}
+
+            def _fetch_sib(sib_entry: dict) -> tuple[str, dict | None]:
+                s_asin = sib_entry["asin"]
+                try:
+                    s_off = _build_amazon_offer_sync(
+                        f"https://www.amazon.com.br/dp/{s_asin}",
+                        expand_variants=False,
+                    )
+                    if not s_off.get("size"):
+                        s_off["size"] = sib_entry["size"]
+                    if not s_off.get("units") and sib_entry.get("units"):
+                        s_off["units"] = sib_entry["units"]
+                    if s_off.get("size") and s_off.get("units"):
+                        s_off["label_short"] = f"{s_off['size']} com {s_off['units']}"
+                        if s_off.get("current_price"):
+                            up = round(
+                                float(s_off["current_price"]) / int(s_off["units"]), 2
+                            )
+                            s_off["unit_price"] = up
+                            s_off["unit_price_str"] = f"{up:.2f}".replace(".", ",")
+                            s_off["summary_line"] = (
+                                f"{s_off['label_short']} ({s_off['unit_price_str']} a unidade)"
+                            )
+                    return s_asin, s_off
+                except Exception as e_sib:
+                    logger.debug(f"Falha ao expandir variação {s_asin}: {e_sib}")
+                    return s_asin, None
+
+            with ThreadPoolExecutor(max_workers=min(6, len(other_asins))) as ex:
+                for s_asin, s_off in ex.map(_fetch_sib, other_asins):
+                    if s_off and s_off.get("current_price") is not None:
+                        fetched_map[s_asin] = s_off
+
+            anchor_price = float(offer["current_price"])
+            ordered_variants: list[dict] = []
+            for sib in siblings:
+                v_off = fetched_map.get(sib["asin"])
+                if not v_off or v_off.get("current_price") is None:
+                    continue
+                v_price = float(v_off["current_price"])
+                if not (anchor_price * 0.55 <= v_price <= anchor_price * 1.45):
+                    continue
+                ordered_variants.append(v_off)
+
+            if len(ordered_variants) >= 2:
+                offer["variants"] = ordered_variants
+
+    return offer
 
 
 async def get_amazon_offer(raw_url: str) -> dict:
@@ -635,9 +1020,13 @@ async def get_amazon_offer(raw_url: str) -> dict:
 
 
 async def get_multiple_amazon_offers(urls: list[str]) -> list[dict]:
+    expand_flag = None if len(urls) <= 1 else False
+
     def _fetch_all():
         with ThreadPoolExecutor(max_workers=min(6, max(1, len(urls)))) as ex:
-            return list(ex.map(_build_amazon_offer_sync, urls))
+            return list(
+                ex.map(lambda u: _build_amazon_offer_sync(u, expand_flag), urls)
+            )
 
     return await asyncio.to_thread(_fetch_all)
 
@@ -651,7 +1040,7 @@ def _extract_common_base_title(titles: list[str]) -> str:
         return "Oferta Especial Amazon"
     first = titles[0]
     cleaned = re.sub(
-        r"\b(?:Tamanho|Tam\.?)?\s*(?:RN|XXXG|XXG|XG|SXG|EG|P|M|G)\b.*$",
+        r"\b(?:Mega|Hiper|Jumbo|Super)?\s*(?:Tamanho|Tam\.?)?\s*(?:RN|XXXG|XXG|XG|SXG|EG|P|M|G)\b.*$",
         "",
         first,
         flags=re.IGNORECASE,
@@ -675,48 +1064,51 @@ def format_multi_variant_amazon_message(offers: list[dict]) -> str:
     titles = [o.get("title") or "" for o in valid_offers if o.get("title")]
     base_title = _extract_common_base_title(titles)
 
-    prices = [o["current_price"] for o in valid_offers if o.get("current_price")]
+    prices = [float(o["current_price"]) for o in valid_offers if o.get("current_price")]
     any_sns = any(o.get("has_sns") for o in valid_offers)
     any_coupon = next(
         (o.get("coupon_badge") for o in valid_offers if o.get("coupon_badge")), None
     )
 
-    lines = [f"🔥 <b>{html.escape(base_title)}</b>"]
+    lines = [f"<b>{html.escape(base_title)}</b>"]
 
+    same_price_band = bool(prices) and (max(prices) - min(prices) < 1.0)
     if prices:
-        min_p, max_p = min(prices), max(prices)
-        if abs(max_p - min_p) < 1.0:
-            lines.append(f"💰 <b>{_brl(min_p)} cada</b>")
+        min_p = min(prices)
+        if same_price_band:
+            lines.append(f"\n<b>{_brl(min_p)} cada</b>")
         else:
-            lines.append(f"💰 <b>A partir de {_brl(min_p)}</b>")
+            lines.append(f"\n<b>A partir de {_brl(min_p)}</b>")
 
     if any_sns:
-        lines.append("🔄 <i>Selecione a opção “Programe e Poupe”</i>")
+        lines.append('\n👉🏻 <i>Selecione a opção "Programe e Poupe"</i>')
     if any_coupon:
-        lines.append(f"🎟️ <i>Ative o {html.escape(any_coupon)} na página</i>")
+        lines.append(f"\n🎟️ <i>Ative o {html.escape(any_coupon)} na página</i>")
 
     summary_lines = []
     for off in valid_offers:
-        s_line = off.get("summary_line")
+        s_line = off.get("summary_line") or off.get("label_short")
         if s_line:
-            if (
-                prices
-                and (max(prices) - min(prices) >= 5.0)
-                and off.get("current_price")
-            ):
-                s_line += f" — {_brl(off['current_price'])}"
-            summary_lines.append(f"• {html.escape(s_line)}")
+            if not same_price_band and off.get("current_price"):
+                s_line += f" — {_brl(float(off['current_price']))}"
+            summary_lines.append(html.escape(s_line))
 
     if summary_lines:
         lines.append("\n" + "\n".join(summary_lines))
 
-    lines.append("")
+    link_blocks = []
     for idx, off in enumerate(valid_offers, 1):
         lbl = (
             off.get("label_short") or (off.get("title") or f"Opção {idx}")[:45].strip()
         )
-        lines.append(f"<b>{html.escape(lbl)}</b>\n👉 {off['affiliate_url']}")
+        link_blocks.append(f"<b>{html.escape(lbl)}</b>\n{off['affiliate_url']}")
 
+    if link_blocks:
+        lines.append("\n" + "\n\n".join(link_blocks))
+
+    lines.append(
+        "\n🚚 <i>Frete Grátis com Amazon Prime (ou conforme regras do app)!</i>"
+    )
     base_msg = "\n".join(lines).strip()
 
     return prepend_ai_hook_to_message(
@@ -735,12 +1127,16 @@ def format_product_message(
     extra_coupon_links: list[str] | None = None,
 ) -> str:
     """
-    Padrão Curto Unificado (5 a 6 linhas):
-    🔥 Título Limpo
-    💰 De ~R$ X~ por R$ Y (Z% OFF)
-    📦 Detalhe extra (Custo unitário / Programe e Poupe / Parcelamento / Cupom)
-    👉 Link direto
+    Se o produto tiver variações expandidas (ex: fraldas com P/M/G/XG/XXG),
+    delega automaticamente para o formato Multi-Variação.
+    Caso contrário, exibe:
+    - De R$ cheio por R$ compra única (X% OFF)
+    - Preço no Programe e Poupe logo abaixo (Y% OFF), quando disponível
     """
+    variants = offer.get("variants") or []
+    if len(variants) >= 2:
+        return format_multi_variant_amazon_message(variants)
+
     aff_link = link or offer.get("affiliate_url") or ""
     raw_title = offer.get("title")
     short_title = (
@@ -750,34 +1146,59 @@ def format_product_message(
     )
 
     cur = offer.get("current_price")
+    reg = offer.get("regular_price")
+    sns = offer.get("sns_price")
     orig = offer.get("original_price")
     disc = offer.get("discount_pct")
     inst = offer.get("installments_text")
     coupon_badge = offer.get("coupon_badge")
-    has_sns = offer.get("has_sns", False)
+    has_sns = bool(offer.get("has_sns") and sns is not None)
     unit_price_str = offer.get("unit_price_str")
     units = offer.get("units")
 
-    disc_badge = f" <i>({int(disc)}% OFF)</i>" if (disc and int(disc) > 0) else ""
+    one_time_price = reg if reg is not None else cur
+
+    reg_disc = None
+    if orig and one_time_price and orig > one_time_price:
+        reg_disc = round(((orig - one_time_price) / orig) * 100)
+    elif not has_sns and disc and int(disc) > 0:
+        reg_disc = int(disc)
+
+    sns_disc = None
+    if has_sns and sns is not None:
+        ref_base = orig if (orig and orig > sns) else one_time_price
+        if ref_base and ref_base > sns:
+            sns_disc = round(((ref_base - sns) / ref_base) * 100)
+
+    reg_disc_badge = (
+        f" <i>({int(reg_disc)}% OFF)</i>" if (reg_disc and int(reg_disc) > 0) else ""
+    )
+    sns_disc_badge = (
+        f" <i>({int(sns_disc)}% OFF)</i>" if (sns_disc and int(sns_disc) > 0) else ""
+    )
 
     lines = [f"🔥 <b>{html.escape(short_title)}</b>"]
 
-    if cur is not None:
-        if orig and orig > cur:
+    if one_time_price is not None:
+        if orig and orig > one_time_price:
             lines.append(
-                f"💰 De <s>{_brl(orig)}</s> por <b>{_brl(cur)}</b>{disc_badge}"
+                f"💰 De <s>{_brl(orig)}</s> por <b>{_brl(one_time_price)}</b>{reg_disc_badge}"
             )
         else:
-            lines.append(f"💰 Por <b>{_brl(cur)}</b>{disc_badge}")
+            lines.append(f"💰 Por <b>{_brl(one_time_price)}</b>{reg_disc_badge}")
 
-        if unit_price_str and units and cur < 300:
+        if has_sns and sns is not None:
+            lines.append(
+                f"🔄 <b>{_brl(sns)}</b> no <i>Programe e Poupe</i>{sns_disc_badge}"
+            )
+
+        best_price = sns if (has_sns and sns is not None) else one_time_price
+        if unit_price_str and units and best_price < 300:
             lines.append(f"📦 <i>Sai a R$ {unit_price_str}/un ({units} un.)</i>")
     else:
         lines.append("💰 <i>Confira o preço promocional no link abaixo</i>")
 
-    if has_sns:
-        lines.append('🔄 <i>Selecione "Programe e Poupe" na página</i>')
-    elif coupon_badge:
+    if coupon_badge:
         lines.append(f'🎟️ <i>Marque "{html.escape(coupon_badge)}" na página</i>')
     elif inst:
         lines.append(f"💳 <i>{html.escape(inst)}</i>")
@@ -789,13 +1210,14 @@ def format_product_message(
     lines.append(f"\n🛒 <b>Compre na Amazon:</b>\n👉 {aff_link}")
     base_msg = "\n".join(lines)
 
+    best_disc = sns_disc or reg_disc or disc
     if "PREVIA_SIMULACAO" not in aff_link and raw_title:
         return prepend_ai_hook_to_message(
             base_message=base_msg,
             title=short_title,
             current_price=cur,
             original_price=orig,
-            discount_pct=disc,
+            discount_pct=best_disc,
             store="Amazon",
         )
 

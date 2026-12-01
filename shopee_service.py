@@ -1,4 +1,5 @@
 import hashlib
+import math
 import time
 import requests
 import re
@@ -19,6 +20,17 @@ from offer_comparator import (
 
 logger = logging.getLogger(__name__)
 cuiaba_tz = timezone(timedelta(hours=-4))
+
+SHOPEE_SEARCH_METHODS = {
+    "top_offers": "🔥 Top Ofertas (Mais Vendidos)",
+    "high_commission": "💰 Maior Comissão",
+    "key_sellers": "⭐ Key Sellers / Virais",
+    "partner_shops": "🏪 Lojas Parceiras",
+    "categories": "📂 Categorias Marcadas",
+    "keywords": "🔎 Palavras-chave Extras",
+}
+
+DEFAULT_SHOPEE_SEARCH_METHODS = "top_offers,high_commission,key_sellers,categories"
 
 # Dicionário estático de fallback caso a Shopee demore a responder na busca dinâmica
 SHOPEE_CATEGORIES = {
@@ -77,6 +89,21 @@ SHOPEE_CATEGORIES = {
     },
 }
 
+_PRODUCT_NODES_FIELDS = """
+    itemId
+    productName
+    priceMin
+    priceMax
+    priceDiscountRate
+    commissionRate
+    ratingStar
+    sales
+    shopName
+    productLink
+    offerLink
+    imageUrl
+"""
+
 
 class ShopeeAffiliateAPI:
     GRAPHQL_URL = "https://open-api.affiliate.shopee.com.br/graphql"
@@ -88,6 +115,24 @@ class ShopeeAffiliateAPI:
         adapter = HTTPAdapter(pool_connections=5, pool_maxsize=10, max_retries=0)
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
+
+    @staticmethod
+    def get_active_search_methods() -> list[str]:
+        raw = get_config("shopee_search_methods")
+        if raw is None:
+            raw = DEFAULT_SHOPEE_SEARCH_METHODS
+        methods = [
+            m.strip() for m in raw.split(",") if m.strip() in SHOPEE_SEARCH_METHODS
+        ]
+        return methods or ["high_commission", "top_offers"]
+
+    @staticmethod
+    def _commission_to_pct(raw_rate) -> float:
+        try:
+            val = float(raw_rate or 0)
+            return round(val * 100.0, 2) if val <= 1.0 else round(val, 2)
+        except Exception:
+            return 0.0
 
     @staticmethod
     def get_available_shopee_categories() -> dict:
@@ -220,7 +265,7 @@ class ShopeeAffiliateAPI:
         return hashlib.sha256(factor.encode("utf-8")).hexdigest()
 
     def _graphql_request(
-        self, query: str, timeout: float = 12.0, max_retries: int = 2
+        self, query: str, timeout: float = 12.0, max_retries: int = 1
     ) -> dict:
         payload_str = json.dumps({"query": query})
 
@@ -287,19 +332,7 @@ class ShopeeAffiliateAPI:
     def get_product_offer(self, item_id: int) -> dict | None:
         query = f"""query {{
             productOfferV2(itemId: {item_id}) {{
-                nodes {{
-                    itemId
-                    productName
-                    priceMin
-                    priceMax
-                    priceDiscountRate
-                    ratingStar
-                    sales
-                    shopName
-                    productLink
-                    offerLink
-                    imageUrl
-                }}
+                nodes {{ {_PRODUCT_NODES_FIELDS} }}
             }}
         }}"""
         data = self._graphql_request(query)
@@ -311,24 +344,8 @@ class ShopeeAffiliateAPI:
     ) -> tuple[list[dict], bool]:
         query = f"""query {{
             productOfferV2(listType: 2, page: {page}, limit: {limit}) {{
-                nodes {{
-                    itemId
-                    productName
-                    priceMin
-                    priceMax
-                    priceDiscountRate
-                    ratingStar
-                    sales
-                    shopName
-                    productLink
-                    offerLink
-                    imageUrl
-                }}
-                pageInfo {{
-                    page
-                    limit
-                    hasNextPage
-                }}
+                nodes {{ {_PRODUCT_NODES_FIELDS} }}
+                pageInfo {{ page limit hasNextPage }}
             }}
         }}"""
         data = self._graphql_request(query)
@@ -336,6 +353,78 @@ class ShopeeAffiliateAPI:
         nodes = conn_data.get("nodes", [])
         has_next = bool(conn_data.get("pageInfo", {}).get("hasNextPage", False))
         return nodes, has_next
+
+    def get_high_commission_offers(
+        self, page: int = 1, limit: int = 50
+    ) -> tuple[list[dict], bool]:
+        query = f"""query {{
+            productOfferV2(listType: 0, sortType: 5, page: {page}, limit: {limit}) {{
+                nodes {{ {_PRODUCT_NODES_FIELDS} }}
+                pageInfo {{ page limit hasNextPage }}
+            }}
+        }}"""
+        data = self._graphql_request(query)
+        conn_data = data.get("productOfferV2", {})
+        nodes = conn_data.get("nodes", [])
+        has_next = bool(conn_data.get("pageInfo", {}).get("hasNextPage", False))
+        return nodes, has_next
+
+    def get_key_seller_offers(
+        self, page: int = 1, limit: int = 50
+    ) -> tuple[list[dict], bool]:
+        query = f"""query {{
+            productOfferV2(isKeySeller: true, sortType: 1, page: {page}, limit: {limit}) {{
+                nodes {{ {_PRODUCT_NODES_FIELDS} }}
+                pageInfo {{ page limit hasNextPage }}
+            }}
+        }}"""
+        data = self._graphql_request(query)
+        conn_data = data.get("productOfferV2", {})
+        nodes = conn_data.get("nodes", [])
+        has_next = bool(conn_data.get("pageInfo", {}).get("hasNextPage", False))
+        return nodes, has_next
+
+    def get_random_partner_shop_offers(
+        self,
+        shops_to_pick: int = 2,
+        limit_per_shop: int = 15,
+        blocked_terms: list[str] | None = None,
+    ) -> list[dict]:
+        shop_page = random.randint(1, 5)
+        query_shops = f"""query {{
+            shopOfferV2(shopType: [1, 4], isKeySeller: true, sortType: 2, page: {shop_page}, limit: 20) {{
+                nodes {{ shopId shopName }}
+            }}
+        }}"""
+        data = self._graphql_request(query_shops)
+        shops = (data.get("shopOfferV2") or {}).get("nodes") or []
+        if not shops:
+            return []
+
+        if blocked_terms:
+            shops = [
+                sh
+                for sh in shops
+                if not self._is_title_blocked(sh.get("shopName") or "", blocked_terms)
+            ]
+        if not shops:
+            return []
+
+        picked_shops = random.sample(shops, k=min(shops_to_pick, len(shops)))
+        collected: list[dict] = []
+        for sh in picked_shops:
+            shop_id = sh.get("shopId")
+            if not shop_id:
+                continue
+            q_prod = f"""query {{
+                productOfferV2(shopId: {shop_id}, sortType: 2, page: 1, limit: {limit_per_shop}) {{
+                    nodes {{ {_PRODUCT_NODES_FIELDS} }}
+                }}
+            }}"""
+            p_data = self._graphql_request(q_prod)
+            nodes = (p_data.get("productOfferV2") or {}).get("nodes") or []
+            collected.extend(nodes)
+        return collected
 
     def get_best_selling_offers(
         self, keyword: str | None = None, page: int = 1, limit: int = 50
@@ -348,24 +437,8 @@ class ShopeeAffiliateAPI:
 
         query = f"""query {{
             productOfferV2({params}) {{
-                nodes {{
-                    itemId
-                    productName
-                    priceMin
-                    priceMax
-                    priceDiscountRate
-                    ratingStar
-                    sales
-                    shopName
-                    productLink
-                    offerLink
-                    imageUrl
-                }}
-                pageInfo {{
-                    page
-                    limit
-                    hasNextPage
-                }}
+                nodes {{ {_PRODUCT_NODES_FIELDS} }}
+                pageInfo {{ page limit hasNextPage }}
             }}
         }}"""
         data = self._graphql_request(query)
@@ -375,108 +448,125 @@ class ShopeeAffiliateAPI:
         return nodes, has_next
 
     async def extract_shopee_video_fast(self, browser, product_url: str) -> str | None:
-        if not browser:
-            return None
+        from playwright.async_api import async_playwright
 
         captured_video_url = None
-        context = None
 
-        async def _run_extraction():
-            nonlocal captured_video_url, context
-            context = await browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                viewport={"width": 1366, "height": 768},
-            )
-            page = await context.new_page()
+        async def _run_with_browser(active_browser):
+            nonlocal captured_video_url
+            context = None
+            try:
+                context = await active_browser.new_context(
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    viewport={"width": 1366, "height": 768},
+                )
+                page = await context.new_page()
 
-            await page.add_init_script("""
-                window.__captured_video = null;
-                const checkVideo = () => {
-                    const v = document.querySelector('video, video source');
-                    if (v && (v.src || v.currentSrc)) {
-                        window.__captured_video = v.src || v.currentSrc;
-                    }
-                };
-                const observer = new MutationObserver(checkVideo);
-                observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
-            """)
+                await page.add_init_script("""
+                    window.__captured_video = null;
+                    const checkVideo = () => {
+                        const v = document.querySelector('video, video source');
+                        if (v && (v.src || v.currentSrc)) {
+                            window.__captured_video = v.src || v.currentSrc;
+                        }
+                    };
+                    const observer = new MutationObserver(checkVideo);
+                    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+                """)
 
-            def on_request(request):
-                nonlocal captured_video_url
-                req_url = request.url
-                if ".mp4" in req_url and (
-                    "susercontent.com" in req_url or "shopee" in req_url
-                ):
-                    captured_video_url = req_url.split("?")[0]
+                def on_request(request):
+                    nonlocal captured_video_url
+                    req_url = request.url
+                    if ".mp4" in req_url and (
+                        "susercontent.com" in req_url or "shopee" in req_url
+                    ):
+                        captured_video_url = req_url.split("?")[0]
 
-            async def on_response(response):
-                nonlocal captured_video_url
-                if captured_video_url:
-                    return
-                res_url = response.url
-                if ".mp4" in res_url and (
-                    "susercontent.com" in res_url or "shopee" in res_url
-                ):
-                    captured_video_url = res_url.split("?")[0]
-                    return
-                if (
-                    "pdp/get" in res_url or "item/get" in res_url
-                ) and response.status == 200:
+                async def on_response(response):
+                    nonlocal captured_video_url
+                    if captured_video_url:
+                        return
+                    res_url = response.url
+                    if ".mp4" in res_url and (
+                        "susercontent.com" in res_url or "shopee" in res_url
+                    ):
+                        captured_video_url = res_url.split("?")[0]
+                        return
+                    if (
+                        "pdp/get" in res_url or "item/get" in res_url
+                    ) and response.status == 200:
+                        try:
+                            body = await asyncio.wait_for(response.text(), timeout=2.0)
+                            match = re.search(r'https?://[^"\'\s\\]+\.mp4', body)
+                            if match:
+                                captured_video_url = (
+                                    match.group(0)
+                                    .replace("\\u002F", "/")
+                                    .replace("\\/", "/")
+                                )
+                        except Exception:
+                            pass
+
+                page.on("request", on_request)
+                page.on("response", on_response)
+
+                try:
+                    await page.goto(product_url, wait_until="commit", timeout=8000)
+                except Exception:
+                    pass
+
+                for _ in range(12):
+                    if captured_video_url:
+                        break
+                    if "/buyer/login" in page.url or "/verify/" in page.url:
+                        break
                     try:
-                        body = await asyncio.wait_for(response.text(), timeout=2.0)
-                        match = re.search(r'https?://[^"\'\s\\]+\.mp4', body)
-                        if match:
-                            captured_video_url = (
-                                match.group(0)
-                                .replace("\\u002F", "/")
-                                .replace("\\/", "/")
+                        found = await page.evaluate(r"""() => {
+                            if (window.__captured_video) return window.__captured_video;
+                            const v = document.querySelector('video, video source');
+                            if (v && (v.src || v.currentSrc)) return v.src || v.currentSrc;
+                            const html = document.documentElement.innerHTML;
+                            const m = html.match(/https?:\/\/[^"'\s\\]+\.mp4/);
+                            return m ? m[0] : null;
+                        }""")
+                        if found and "http" in found:
+                            captured_video_url = found.replace("\\u002F", "/").replace(
+                                "\\/", "/"
                             )
+                            break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.5)
+
+                return captured_video_url
+            finally:
+                if context:
+                    try:
+                        await context.close()
                     except Exception:
                         pass
 
-            page.on("request", on_request)
-            page.on("response", on_response)
-
-            try:
-                await page.goto(product_url, wait_until="commit", timeout=8000)
-            except Exception:
-                pass
-
-            for _ in range(12):
-                if captured_video_url:
-                    break
-                if "/buyer/login" in page.url or "/verify/" in page.url:
-                    break
+        async def _execute():
+            if browser is not None:
+                return await _run_with_browser(browser)
+            async with async_playwright() as p:
+                temp_browser = await p.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                    ],
+                )
                 try:
-                    found = await page.evaluate(r"""() => {
-                        if (window.__captured_video) return window.__captured_video;
-                        const v = document.querySelector('video, video source');
-                        if (v && (v.src || v.currentSrc)) return v.src || v.currentSrc;
-                        const html = document.documentElement.innerHTML;
-                        const m = html.match(/https?:\/\/[^"'\s\\]+\.mp4/);
-                        return m ? m[0] : null;
-                    }""")
-                    if found and "http" in found:
-                        captured_video_url = found.replace("\\u002F", "/").replace(
-                            "\\/", "/"
-                        )
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(0.5)
-
-            return captured_video_url
+                    return await _run_with_browser(temp_browser)
+                finally:
+                    await temp_browser.close()
 
         try:
-            return await asyncio.wait_for(_run_extraction(), timeout=10.0)
+            return await asyncio.wait_for(_execute(), timeout=15.0)
         except Exception:
             return captured_video_url
-        finally:
-            if context:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
 
     def generate_short_link(self, origin_url: str) -> str:
         safe_origin_url = json.dumps(origin_url)
@@ -667,39 +757,86 @@ class ShopeeAffiliateAPI:
             f"👉 {aff_link}"
         )
 
-    def _harvest_valid_offers_deep(
+    def _passes_quality_filters(
         self,
+        offer: dict,
+        min_price: float,
+        max_price: float,
+        min_discount: float,
+        min_commission: float,
+        relax_level: int = 0,
+    ) -> bool:
+        """
+        Níveis de relaxamento progressivo (sem chamadas extras à API):
+          0 = estrito (preço mín/máx + desconto + comissão)
+          1 = relaxa comissão
+          2 = relaxa comissão + desconto
+          3 = relaxa comissão + desconto + preço máximo (mantém apenas preço mínimo)
+        """
+        price_val = float(offer.get("priceMin") or 0)
+        if min_price > 0 and price_val < min_price:
+            return False
+        if relax_level < 3 and max_price > 0 and price_val > max_price:
+            return False
+        if relax_level < 2 and min_discount > 0:
+            disc_val = float(offer.get("priceDiscountRate") or 0)
+            if disc_val < min_discount:
+                return False
+        if relax_level < 1 and min_commission > 0:
+            comm_pct = self._commission_to_pct(offer.get("commissionRate"))
+            if comm_pct < min_commission:
+                return False
+        return True
+
+    def _harvest_by_methods(
+        self,
+        count: int,
         target_date: str,
         dedup_days: int,
         dedup_threshold: float,
-        general_target: int,
-        categories_target: int,
+        active_methods: list[str],
         categories_csv: str,
         keywords_csv: str,
         blocked_terms: list[str] | None = None,
         stats_out: dict | None = None,
-    ) -> tuple[list[dict], list[dict], list[dict]]:
+    ) -> tuple[list[dict], list[dict]]:
+        """
+        Coleta ofertas apenas dos métodos marcados (checkboxes), aplica filtros de qualidade
+        com relaxamento progressivo em memória e faz distribuição igualitária + intercalada.
+        """
+        min_price = float(get_config("shopee_min_price") or "15")
+        max_price = float(get_config("shopee_max_price") or "350")
+        min_discount = float(get_config("shopee_min_discount") or "10")
+        min_commission = float(get_config("shopee_min_commission") or "5")
+
+        keywords = [k.strip() for k in (keywords_csv or "").split(",") if k.strip()]
+        methods = [m for m in active_methods if m in SHOPEE_SEARCH_METHODS]
+        if "keywords" in methods and not keywords:
+            methods.remove("keywords")
+        if not methods:
+            methods = ["high_commission", "top_offers"]
+
         preloaded_profiles = load_recent_queue_profiles(days=dedup_days)
         seen_ids: set[int] = set()
         seen_product_types: set[str] = set()
+        accepted_titles: list[str] = []
         all_raw_backup: list[dict] = []
         blocked_list = blocked_terms or []
         skipped_dups = 0
-        accepted_cats_count: dict[str, int] = {}
+        accepted_buckets_count: dict[str, int] = {}
 
-        desired_general_pool_size = max(general_target * 2, 8)
-        desired_cat_pool_size = max(categories_target * 2, 14)
+        per_method_quota = max(2, math.ceil(count / max(1, len(methods))) + 1)
 
-        def _filter_unseen_nodes(
+        def _collect_dedup_candidates(
             nodes: list[dict],
             bucket_label: str,
-            existing_pool_titles: list[str],
-            max_take: int = 999,
+            method_key: str,
+            max_keep: int = 25,
         ) -> list[dict]:
             nonlocal skipped_dups
-            approved = []
+            kept: list[dict] = []
             for offer in nodes:
-                if len(approved) >= max_take:
+                if len(kept) >= max_keep:
                     break
                 item_id = offer.get("itemId")
                 if not item_id or item_id in seen_ids:
@@ -714,12 +851,12 @@ class ShopeeAffiliateAPI:
                     skipped_dups += 1
                     continue
 
-                prod_type_key = self._extract_product_type_key(product_name)
-                if prod_type_key and prod_type_key in seen_product_types:
+                if self._is_title_blocked(offer.get("shopName") or "", blocked_list):
                     skipped_dups += 1
                     continue
 
                 offer["_source_bucket"] = bucket_label
+                offer["_source_method"] = method_key
                 all_raw_backup.append(offer)
 
                 product_url = (
@@ -742,141 +879,205 @@ class ShopeeAffiliateAPI:
                     candidate_url=product_url,
                     days=dedup_days,
                     threshold=dedup_threshold,
-                    extra_accepted_titles=existing_pool_titles,
+                    extra_accepted_titles=accepted_titles,
                     preloaded_db_profiles=preloaded_profiles,
                 )
                 if is_dup:
                     skipped_dups += 1
                     continue
 
-                if prod_type_key:
-                    seen_product_types.add(prod_type_key)
-                existing_pool_titles.append(product_name)
-                approved.append(offer)
-                accepted_cats_count[bucket_label] = (
-                    accepted_cats_count.get(bucket_label, 0) + 1
-                )
-            return approved
+                kept.append(offer)
+            return kept
 
-        dynamic_categories = self.get_available_shopee_categories()
+        # 1. Coleta enxuta por método ativo
+        raw_candidates_by_method: dict[str, list[dict]] = {m: [] for m in methods}
+        shuffled_methods = list(methods)
+        random.shuffle(shuffled_methods)
 
-        raw_categories = [
-            c.strip() for c in (categories_csv or "").split(",") if c.strip()
-        ]
-        if not raw_categories:
-            raw_categories = list(dynamic_categories.keys())[:3]
-
-        max_cats_per_run = max(5, min(8, categories_target + 2))
-        if len(raw_categories) > max_cats_per_run:
-            raw_categories = random.sample(raw_categories, k=max_cats_per_run)
-
-        per_cat_desired = max(
-            6, int(desired_cat_pool_size / max(1, len(raw_categories))) + 2
-        )
-        valid_by_cat: dict[str, list[dict]] = {cat: [] for cat in raw_categories}
-        cat_accepted_titles: list[str] = []
-
-        for cat in raw_categories:
-            # Busca subtermos da árvore dinâmica da Shopee
-            cat_match = next(
-                (v for k, v in dynamic_categories.items() if k.lower() == cat.lower()),
-                None,
-            )
-            if cat_match and cat_match.get("subterms"):
-                subterms = list(cat_match["subterms"])
-            else:
-                subterms = [cat]
-
-            random.shuffle(subterms)
-            max_per_subterm = max(2, int(per_cat_desired / max(1, len(subterms))) + 1)
-
-            for term in subterms:
-                if len(valid_by_cat[cat]) >= per_cat_desired:
-                    break
-
-                chosen_page = random.randint(1, 20)
-                nodes, _ = self.get_best_selling_offers(
-                    keyword=term, page=chosen_page, limit=50
-                )
-                if not nodes and chosen_page > 5:
-                    nodes, _ = self.get_best_selling_offers(
-                        keyword=term, page=random.randint(1, 5), limit=50
-                    )
-                if not nodes:
-                    nodes, _ = self.get_best_selling_offers(
-                        keyword=term, page=1, limit=50
-                    )
-                if not nodes:
-                    continue
-
-                random.shuffle(nodes)
-                new_valid = _filter_unseen_nodes(
-                    nodes, cat, cat_accepted_titles, max_take=max_per_subterm
-                )
-                valid_by_cat[cat].extend(new_valid)
-
-            random.shuffle(valid_by_cat[cat])
-
-        valid_categories_pool: list[dict] = []
-        cat_keys = list(valid_by_cat.keys())
-        while any(valid_by_cat[k] for k in cat_keys):
-            random.shuffle(cat_keys)
-            for k in cat_keys:
-                if valid_by_cat[k]:
-                    valid_categories_pool.append(valid_by_cat[k].pop(0))
-
-        valid_general_pool: list[dict] = []
-        gen_accepted_titles: list[str] = list(cat_accepted_titles)
-        keywords = [k.strip() for k in (keywords_csv or "").split(",") if k.strip()]
-
-        for page_top in random.sample(range(1, 31), k=2):
-            if len(valid_general_pool) >= desired_general_pool_size:
-                break
-            nodes, _ = self.get_top_performing_offers(page=page_top, limit=50)
-            if not nodes:
+        for m_key in shuffled_methods:
+            if m_key == "top_offers":
                 nodes, _ = self.get_top_performing_offers(
-                    page=random.randint(1, 5), limit=50
+                    page=random.randint(1, 15), limit=50
                 )
-            if not nodes:
-                continue
-            random.shuffle(nodes)
-            valid_general_pool.extend(
-                _filter_unseen_nodes(
-                    nodes, "Mais Vendidos / Top", gen_accepted_titles, max_take=6
-                )
-            )
-
-        if keywords:
-            random.shuffle(keywords)
-            for kw in keywords:
-                if len(valid_general_pool) >= desired_general_pool_size:
-                    break
-                nodes, _ = self.get_best_selling_offers(keyword=kw, page=1, limit=50)
                 if not nodes:
-                    continue
+                    nodes, _ = self.get_top_performing_offers(page=1, limit=50)
                 random.shuffle(nodes)
-                valid_general_pool.extend(
-                    _filter_unseen_nodes(
-                        nodes, f"Busca: {kw.title()}", gen_accepted_titles, max_take=2
-                    )
-                )
-        elif len(valid_general_pool) < desired_general_pool_size:
-            nodes, _ = self.get_best_selling_offers(
-                keyword=None, page=random.choice([1, 2]), limit=50
-            )
-            if nodes:
-                random.shuffle(nodes)
-                valid_general_pool.extend(
-                    _filter_unseen_nodes(
-                        nodes, "Mais Vendidos / Top", gen_accepted_titles, max_take=6
-                    )
+                raw_candidates_by_method[m_key].extend(
+                    _collect_dedup_candidates(nodes, "Top Ofertas", m_key)
                 )
 
-        random.shuffle(valid_general_pool)
+            elif m_key == "high_commission":
+                nodes, _ = self.get_high_commission_offers(
+                    page=random.randint(1, 10), limit=50
+                )
+                if not nodes:
+                    nodes, _ = self.get_high_commission_offers(page=1, limit=50)
+                random.shuffle(nodes)
+                raw_candidates_by_method[m_key].extend(
+                    _collect_dedup_candidates(nodes, "Maior Comissão", m_key)
+                )
+
+            elif m_key == "key_sellers":
+                nodes, _ = self.get_key_seller_offers(
+                    page=random.randint(1, 8), limit=50
+                )
+                if not nodes:
+                    nodes, _ = self.get_key_seller_offers(page=1, limit=50)
+                random.shuffle(nodes)
+                raw_candidates_by_method[m_key].extend(
+                    _collect_dedup_candidates(nodes, "Key Sellers", m_key)
+                )
+
+            elif m_key == "partner_shops":
+                nodes = self.get_random_partner_shop_offers(
+                    shops_to_pick=max(2, min(4, per_method_quota)),
+                    limit_per_shop=15,
+                    blocked_terms=blocked_list,
+                )
+                random.shuffle(nodes)
+                raw_candidates_by_method[m_key].extend(
+                    _collect_dedup_candidates(nodes, "Lojas Parceiras", m_key)
+                )
+
+            elif m_key == "categories":
+                dynamic_categories = self.get_available_shopee_categories()
+                raw_categories = [
+                    c.strip() for c in (categories_csv or "").split(",") if c.strip()
+                ]
+                if not raw_categories:
+                    raw_categories = list(dynamic_categories.keys())[:3]
+
+                cats_to_sample = max(2, min(5, per_method_quota + 1))
+                if len(raw_categories) > cats_to_sample:
+                    raw_categories = random.sample(raw_categories, k=cats_to_sample)
+
+                for cat in raw_categories:
+                    cat_match = next(
+                        (
+                            v
+                            for k, v in dynamic_categories.items()
+                            if k.lower() == cat.lower()
+                        ),
+                        None,
+                    )
+                    subterms = (
+                        list(cat_match["subterms"])
+                        if (cat_match and cat_match.get("subterms"))
+                        else [cat]
+                    )
+                    term = random.choice(subterms)
+                    chosen_page = random.randint(1, 8)
+                    nodes, _ = self.get_best_selling_offers(
+                        keyword=term, page=chosen_page, limit=50
+                    )
+                    if not nodes and chosen_page != 1:
+                        nodes, _ = self.get_best_selling_offers(
+                            keyword=term, page=1, limit=50
+                        )
+                    if not nodes:
+                        continue
+                    random.shuffle(nodes)
+                    raw_candidates_by_method[m_key].extend(
+                        _collect_dedup_candidates(nodes, cat, m_key, max_keep=10)
+                    )
+                random.shuffle(raw_candidates_by_method[m_key])
+
+            elif m_key == "keywords":
+                sample_kws = random.sample(
+                    keywords, k=min(len(keywords), max(2, per_method_quota))
+                )
+                for kw in sample_kws:
+                    nodes, _ = self.get_best_selling_offers(
+                        keyword=kw, page=random.randint(1, 4), limit=50
+                    )
+                    if not nodes:
+                        nodes, _ = self.get_best_selling_offers(
+                            keyword=kw, page=1, limit=50
+                        )
+                    if not nodes:
+                        continue
+                    random.shuffle(nodes)
+                    raw_candidates_by_method[m_key].extend(
+                        _collect_dedup_candidates(
+                            nodes, f"Busca: {kw.title()}", m_key, max_keep=10
+                        )
+                    )
+                random.shuffle(raw_candidates_by_method[m_key])
+
+        # 2. Seleção com relaxamento progressivo em memória (0 chamadas extras à API)
+        selected_ids: set[int] = set()
+        approved_by_method: dict[str, list[dict]] = {m: [] for m in methods}
+        relax_level_used = 0
+
+        for relax_lvl in (0, 1, 2, 3):
+            total_approved = sum(len(v) for v in approved_by_method.values())
+            if total_approved >= count:
+                break
+            if relax_lvl > 0:
+                relax_level_used = relax_lvl
+
+            for m_key in shuffled_methods:
+                for offer in raw_candidates_by_method[m_key]:
+                    iid = offer.get("itemId")
+                    if iid in selected_ids:
+                        continue
+                    if not self._passes_quality_filters(
+                        offer,
+                        min_price=min_price,
+                        max_price=max_price,
+                        min_discount=min_discount,
+                        min_commission=min_commission,
+                        relax_level=relax_lvl,
+                    ):
+                        continue
+
+                    pname = (offer.get("productName") or "").strip()
+                    ptype = self._extract_product_type_key(pname)
+                    if ptype and ptype in seen_product_types:
+                        continue
+
+                    selected_ids.add(iid)
+                    if ptype:
+                        seen_product_types.add(ptype)
+                    accepted_titles.append(pname)
+                    approved_by_method[m_key].append(offer)
+                    b_lbl = offer.get("_source_bucket", m_key)
+                    accepted_buckets_count[b_lbl] = (
+                        accepted_buckets_count.get(b_lbl, 0) + 1
+                    )
+
+        if relax_level_used > 0:
+            relax_names = {
+                1: "Nível 1 (sem comissão mínima)",
+                2: "Nível 2 (sem comissão/desconto mínimos)",
+                3: "Nível 3 (mantendo apenas preço mínimo)",
+            }
+            logger.warning(
+                f"⚠️ [SHOPEE] Relaxamento progressivo acionado: {relax_names.get(relax_level_used)}."
+            )
+
+        # 3. Distribuição igualitária e intercalada (Round-Robin entre métodos ativos)
+        final_interleaved: list[dict] = []
+        rr_order = list(shuffled_methods)
+        while len(final_interleaved) < count and any(
+            approved_by_method[m] for m in rr_order
+        ):
+            for m_key in rr_order:
+                if len(final_interleaved) >= count:
+                    break
+                if approved_by_method[m_key]:
+                    final_interleaved.append(approved_by_method[m_key].pop(0))
+
         if stats_out is not None:
             stats_out["skipped_duplicates"] = skipped_dups
-            stats_out["accepted_categories"] = accepted_cats_count
-        return valid_general_pool, valid_categories_pool, all_raw_backup
+            stats_out["accepted_categories"] = accepted_buckets_count
+            stats_out["total_pool"] = sum(
+                len(v) for v in raw_candidates_by_method.values()
+            )
+            stats_out["relax_level"] = relax_level_used
+            stats_out["methods_used"] = methods
+
+        return final_interleaved, all_raw_backup
 
     def simulate_shopee_offers_selection(
         self,
@@ -884,13 +1085,15 @@ class ShopeeAffiliateAPI:
         target_date: str | None = None,
         categories_override: list[str] | None = None,
         keywords_override: str | None = None,
+        methods_override: list[str] | None = None,
     ) -> dict:
         t0 = time.perf_counter()
         if not target_date:
             target_date = datetime.now(cuiaba_tz).strftime("%Y-%m-%d")
 
-        general_pct = int(get_config("shopee_general_pct") or "30")
-        general_pct = max(0, min(100, general_pct))
+        active_methods = (
+            methods_override if methods_override else self.get_active_search_methods()
+        )
 
         if categories_override:
             target_categories_csv = ", ".join(categories_override)
@@ -917,43 +1120,18 @@ class ShopeeAffiliateAPI:
         dedup_days = int(get_config("dedup_history_days") or "7")
         dedup_threshold = float(get_config("dedup_similarity_threshold") or "60")
 
-        general_target = round(count * (general_pct / 100.0))
-        if general_pct > 0 and count >= 2 and general_target == 0:
-            general_target = 1
-        categories_target = max(0, count - general_target)
-
         stats: dict = {}
-        valid_general_pool, valid_categories_pool, _ = self._harvest_valid_offers_deep(
+        final_offers, _ = self._harvest_by_methods(
+            count=count,
             target_date=target_date,
             dedup_days=dedup_days,
             dedup_threshold=dedup_threshold,
-            general_target=general_target,
-            categories_target=categories_target,
+            active_methods=active_methods,
             categories_csv=target_categories_csv,
             keywords_csv=keywords_csv,
             blocked_terms=combined_blocked,
             stats_out=stats,
         )
-
-        chosen_categories = list(valid_categories_pool[:categories_target])
-        remaining_cat = list(valid_categories_pool[categories_target:])
-
-        chosen_general = list(valid_general_pool[:general_target])
-        remaining_gen = list(valid_general_pool[general_target:])
-
-        total_so_far = len(chosen_general) + len(chosen_categories)
-        if total_so_far < count:
-            missing = count - total_so_far
-            leftovers = remaining_cat + remaining_gen
-            chosen_categories.extend(leftovers[:missing])
-
-        final_offers: list[dict] = []
-        while chosen_categories or chosen_general:
-            for _ in range(2):
-                if chosen_categories:
-                    final_offers.append(chosen_categories.pop(0))
-            if chosen_general:
-                final_offers.append(chosen_general.pop(0))
 
         items_formatted = []
         for offer in final_offers:
@@ -977,6 +1155,9 @@ class ShopeeAffiliateAPI:
                     "price_min": float(offer.get("priceMin") or 0),
                     "price_max": float(offer.get("priceMax") or 0),
                     "discount_pct": int(offer.get("priceDiscountRate") or 0),
+                    "commission_pct": self._commission_to_pct(
+                        offer.get("commissionRate")
+                    ),
                     "rating": float(offer.get("ratingStar") or 0),
                     "sales": int(offer.get("sales") or 0),
                     "category_name": offer.get("_source_bucket", "Shopee"),
@@ -988,8 +1169,8 @@ class ShopeeAffiliateAPI:
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
         return {
             "elapsed_ms": elapsed_ms,
-            "raw_cat_count": len(valid_categories_pool),
-            "raw_gen_count": len(valid_general_pool),
+            "total_pool": stats.get("total_pool", 0),
+            "relax_level": stats.get("relax_level", 0),
             "skipped_duplicates": stats.get("skipped_duplicates", 0),
             "accepted_categories": stats.get("accepted_categories", {}),
             "items": items_formatted,
@@ -1034,8 +1215,7 @@ class ShopeeAffiliateAPI:
         if keywords_csv is None:
             keywords_csv = get_config("auto_keywords") or ""
 
-        general_pct = int(get_config("shopee_general_pct") or "30")
-        general_pct = max(0, min(100, general_pct))
+        active_methods = self.get_active_search_methods()
         target_categories_csv = (
             get_config("shopee_target_categories")
             or "Roupas Femininas, Moda Infantil, Sapatos Femininos"
@@ -1052,58 +1232,35 @@ class ShopeeAffiliateAPI:
         dedup_days = int(get_config("dedup_history_days") or "7")
         dedup_threshold = float(get_config("dedup_similarity_threshold") or "60")
 
-        general_target = round(count * (general_pct / 100.0))
-        if general_pct > 0 and count >= 2 and general_target == 0:
-            general_target = 1
-        categories_target = max(0, count - general_target)
-
         logger.info(
-            f"🔎 Iniciando varredura paginada na Shopee: meta={count} ({general_target} Geral / {categories_target} Categorias)..."
+            f"🔎 Iniciando busca Shopee: meta={count} | Métodos={active_methods}..."
         )
         t_harvest_start = time.perf_counter()
-        valid_general_pool, valid_categories_pool, all_raw_backup = (
-            self._harvest_valid_offers_deep(
-                target_date=target_date,
-                dedup_days=dedup_days,
-                dedup_threshold=dedup_threshold,
-                general_target=general_target,
-                categories_target=categories_target,
-                categories_csv=target_categories_csv,
-                keywords_csv=keywords_csv,
-                blocked_terms=combined_blocked,
-            )
+        stats: dict = {}
+        final_offers, all_raw_backup = self._harvest_by_methods(
+            count=count,
+            target_date=target_date,
+            dedup_days=dedup_days,
+            dedup_threshold=dedup_threshold,
+            active_methods=active_methods,
+            categories_csv=target_categories_csv,
+            keywords_csv=keywords_csv,
+            blocked_terms=combined_blocked,
+            stats_out=stats,
         )
         t_harvest = time.perf_counter() - t_harvest_start
         t_format_start = time.perf_counter()
 
-        logger.info(
-            f"🎯 Pools de inéditos prontos para sorteio: {len(valid_categories_pool)} de Categorias | {len(valid_general_pool)} Gerais."
-        )
-
-        chosen_categories = valid_categories_pool[:categories_target]
-        remaining_cat = valid_categories_pool[categories_target:]
-
-        chosen_general = valid_general_pool[:general_target]
-        remaining_gen = valid_general_pool[general_target:]
-
-        total_so_far = len(chosen_general) + len(chosen_categories)
-        if total_so_far < count:
-            missing = count - total_so_far
-            leftovers = remaining_cat + remaining_gen
-            chosen_categories.extend(leftovers[:missing])
-
-        total_so_far = len(chosen_general) + len(chosen_categories)
-        if total_so_far < count and all_raw_backup:
-            missing = count - total_so_far
+        # Fallback seguro caso ainda falte item após o relaxamento progressivo
+        if len(final_offers) < count and all_raw_backup:
+            missing = count - len(final_offers)
             logger.warning(
-                f"⚠️ Pool estrito de {dedup_days}d rendeu {total_so_far}/{count} itens. Acionando fallback seguro para completar +{missing} ofertas!"
+                f"⚠️ Pool estrito de {dedup_days}d rendeu {len(final_offers)}/{count}. Acionando fallback seguro para +{missing}..."
             )
-            already_chosen_ids = {
-                o.get("itemId") for o in (chosen_general + chosen_categories)
-            }
+            already_chosen_ids = {o.get("itemId") for o in final_offers}
             random.shuffle(all_raw_backup)
             for backup_offer in all_raw_backup:
-                if len(chosen_general) + len(chosen_categories) >= count:
+                if len(final_offers) >= count:
                     break
                 b_id = backup_offer.get("itemId")
                 if not b_id or b_id in already_chosen_ids:
@@ -1119,20 +1276,12 @@ class ShopeeAffiliateAPI:
                 if is_offer_recent(
                     b_url,
                     item_id=b_id,
-                    days=max(3, dedup_days // 2),
+                    days=max(7, dedup_days // 2),
                     target_date=target_date,
                 ):
                     continue
                 already_chosen_ids.add(b_id)
-                chosen_categories.append(backup_offer)
-
-        final_offers: list[dict] = []
-        while chosen_categories or chosen_general:
-            for _ in range(2):
-                if chosen_categories:
-                    final_offers.append(chosen_categories.pop(0))
-            if chosen_general:
-                final_offers.append(chosen_general.pop(0))
+                final_offers.append(backup_offer)
 
         added = 0
         for offer in final_offers:
@@ -1150,7 +1299,7 @@ class ShopeeAffiliateAPI:
 
             msg = self.format_product_message(offer, aff_link)
             media_url = offer.get("imageUrl")
-            category_name = offer.get("_source_bucket", "Mais Vendidos / Top")
+            category_name = offer.get("_source_bucket", "Shopee")
 
             add_to_queue(
                 store="Shopee",
@@ -1167,7 +1316,7 @@ class ShopeeAffiliateAPI:
         t_format = time.perf_counter() - t_format_start
         logger.info(
             f"✅ Shopee Auto concluído: {added}/{count} ofertas ({target_date}) | "
-            f"⏱️ Busca={t_harvest:.1f}s | Format+IA={t_format:.1f}s"
+            f"⏱️ Busca={t_harvest:.1f}s | Format+IA={t_format:.1f}s | Origens={stats.get('accepted_categories', {})}"
         )
         return added
 

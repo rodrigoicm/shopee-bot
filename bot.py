@@ -1,34 +1,31 @@
+import asyncio
+import html
+import logging
 import os
 import re
-import html
-import json
-import logging
-import asyncio
-import requests
-import ml_offer
-from ml_affiliate import create_affiliate_link_full
-import ml_auto
-import amazon_service
-from dataclasses import dataclass, field
-from datetime import datetime, date, timezone, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from datetime import datetime, timedelta, timezone
+
+from dotenv import load_dotenv
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
-    filters,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
-from dotenv import load_dotenv
-from playwright.async_api import async_playwright, Browser, Playwright
 
-from database import init_db, add_to_queue, get_config
+import amazon_service
+import ml_auto
+import ml_offer
+from database import add_to_queue, get_config, init_db
+from ml_affiliate import create_affiliate_link_full
 from shopee_service import ShopeeAffiliateAPI
 from whatsapp_service import (
-    send_whatsapp_offer,
-    WHATSAPP_GROUP_PRINCIPAL,
     WHATSAPP_GROUP_PARCERIA,
+    WHATSAPP_GROUP_PRINCIPAL,
+    send_whatsapp_offer,
 )
 
 load_dotenv()
@@ -47,88 +44,6 @@ AMAZON_URL_PATTERN = amazon_service.AMAZON_URL_PATTERN
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-
-# ---------- ESTADO GLOBAL DO BROWSER / FILA ASSÍNCRONA ----------
-@dataclass
-class MLState:
-    playwright: Playwright | None = None
-    browser: Browser | None = None
-    cookies_dict: dict | None = None
-    cookies_expiration: datetime | None = None
-    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
-    worker_task: asyncio.Task | None = None
-    last_warning_date: date | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
-ml_state = MLState()
-
-
-def get_cookie_expiration(cookies_dict: dict) -> datetime | None:
-    expirations = [
-        c["expires"]
-        for c in cookies_dict.get("cookies", [])
-        if c.get("expires") and c["expires"] > 0
-    ]
-    if not expirations:
-        return None
-    return datetime.fromtimestamp(min(expirations))
-
-
-def load_ml_cookies() -> None:
-    cookies_json_str = os.environ.get("ML_COOKIES_JSON")
-    if not cookies_json_str:
-        logger.warning(
-            "⚠️ ML_COOKIES_JSON não configurado — usando ML_AFFILIATE_COOKIE do .env."
-        )
-        return
-
-    try:
-        ml_state.cookies_dict = json.loads(cookies_json_str)
-    except json.JSONDecodeError as e:
-        logger.error(f"❌ ML_COOKIES_JSON inválido (não é um JSON válido): {e}")
-        return
-
-    ml_state.cookies_expiration = get_cookie_expiration(ml_state.cookies_dict)
-    if ml_state.cookies_expiration:
-        logger.info(
-            f"🍪 Cookie do Mercado Livre carregado, válido até {ml_state.cookies_expiration:%d/%m/%Y %H:%M}"
-        )
-    else:
-        logger.info(
-            "🍪 Cookie do Mercado Livre carregado (sem data de expiração detectável)."
-        )
-
-
-async def maybe_warn_cookie_expiration(update: Update) -> None:
-    if not ml_state.cookies_expiration:
-        return
-
-    today = date.today()
-    if ml_state.last_warning_date == today:
-        return
-
-    days_left = (ml_state.cookies_expiration.date() - today).days
-    if days_left > 3:
-        return
-
-    ml_state.last_warning_date = today
-
-    if days_left >= 0:
-        aviso = (
-            f"⚠️ <b>Atenção:</b> o cookie de sessão do Mercado Livre vence em "
-            f"<b>{ml_state.cookies_expiration:%d/%m/%Y}</b> (em {days_left} dia(s)). "
-            f"Providencie a renovação em breve."
-        )
-    else:
-        aviso = (
-            f"🚨 <b>O cookie de sessão do Mercado Livre já venceu</b> "
-            f"(vencimento em {ml_state.cookies_expiration:%d/%m/%Y}). "
-            f"As conversões de link do Mercado Livre podem falhar até a renovação."
-        )
-
-    await update.message.reply_text(aviso, parse_mode="HTML")
 
 
 # ---------- FUNÇÕES DE LIMPEZA E TRATAMENTO DE TEXTO ----------
@@ -185,26 +100,8 @@ async def convert_mercadolivre_link(product_url: str) -> dict | None:
         return None
 
 
-async def ml_worker() -> None:
-    while True:
-        job = await ml_state.queue.get()
-        product_url: str = job["product_url"]
-        future: asyncio.Future = job["future"]
-        try:
-            result = await convert_mercadolivre_link(product_url)
-            if not future.cancelled():
-                future.set_result(result)
-        except Exception as e:
-            if not future.cancelled():
-                future.set_exception(e)
-        finally:
-            ml_state.queue.task_done()
-
-
 async def enqueue_ml_conversion(product_url: str) -> dict | None:
-    future: asyncio.Future = asyncio.get_running_loop().create_future()
-    await ml_state.queue.put({"product_url": product_url, "future": future})
-    return await future
+    return await convert_mercadolivre_link(product_url)
 
 
 # ---------- COMANDO /gerar PARA LISTA AUTOMÁTICA ----------
@@ -241,8 +138,6 @@ async def handle_gerar_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
 # ---------- HANDLERS ----------
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await maybe_warn_cookie_expiration(update)
-
     raw_text = update.message.text or update.message.caption or ""
 
     shopee_links = [
@@ -266,17 +161,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["platform"] = "shopee"
         context.user_data["shopee_links"] = shopee_links
         context.user_data["raw_url"] = shopee_links[-1]
-        context.user_data["multiple_ml"] = False
     elif amazon_links:
         context.user_data["platform"] = "amazon"
         context.user_data["amazon_links"] = amazon_links
         context.user_data["raw_url"] = amazon_links[-1]
-        context.user_data["multiple_ml"] = False
     else:
         context.user_data["platform"] = "mercadolivre"
         context.user_data["ml_links"] = ml_links
         context.user_data["raw_url"] = ml_links[-1]
-        context.user_data["multiple_ml"] = len(ml_links) > 1
 
     context.user_data["raw_text"] = cleaned_text
 
@@ -328,7 +220,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     platform = context.user_data.get("platform", "shopee")
     raw_text = context.user_data.get("raw_text", "")
     raw_url = context.user_data.get("raw_url", "")
-    multiple_ml = context.user_data.get("multiple_ml", False)
 
     if not raw_text or not raw_url:
         await query.edit_message_text(
@@ -374,7 +265,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     rewritten = rewritten.replace(escape_html(orig_l), new_l)
                 formatted_msg = rewritten
 
-        elif multiple_ml or len(ml_links) > 1:
+        elif len(ml_links) > 1:
             url_map = {}
             main_ml_result = None
             coupon_ml_links = []
@@ -450,12 +341,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif platform == "amazon":
         amazon_links = context.user_data.get("amazon_links", [raw_url])
 
-        # 1. Pega a foto EXCLUSIVAMENTE do primeiro link da lista
         first_amz_res = await amazon_service.get_amazon_offer(amazon_links[0])
         media_url = (first_amz_res or {}).get("image_url")
         product_link = (first_amz_res or {}).get("product_url") or amazon_links[0]
 
-        # 2. Converte todos os links da mensagem em paralelo ou sequência
         amz_offers = await amazon_service.get_multiple_amazon_offers(amazon_links)
 
         url_map: dict[str, str] = {}
@@ -504,7 +393,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
 
         else:
-            # choice == "type_oferta" (Manter Texto)
             category_tag = "Manual Amazon"
             if clean_base_text.strip() in amazon_links:
                 formatted_msg = amazon_service.format_product_message(
@@ -835,46 +723,13 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
             pass
 
 
-# ---------- CICLO DE VIDA DO BROWSER ----------
+# ---------- CICLO DE VIDA DO BOT ----------
 async def on_startup(app: Application) -> None:
-    load_ml_cookies()
-    headless = True
-    ml_state.playwright = await async_playwright().start()
-    ml_state.browser = await ml_state.playwright.chromium.launch(
-        headless=headless,
-        args=[
-            "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-        ],
-    )
-    ml_state.worker_task = asyncio.create_task(ml_worker())
-    logger.info(
-        f"🚀 Browser Playwright iniciado (headless={headless}) e worker da fila em execução."
-    )
+    logger.info("🤖 Handlers do Bot do Telegram prontos (sem Playwright residente).")
 
 
 async def on_shutdown(app: Application) -> None:
-    if ml_state.worker_task:
-        ml_state.worker_task.cancel()
-        try:
-            await ml_state.worker_task
-        except asyncio.CancelledError:
-            pass
-
-    if ml_state.browser:
-        try:
-            await ml_state.browser.close()
-        except Exception:
-            pass
-
-    if ml_state.playwright:
-        try:
-            await ml_state.playwright.stop()
-        except Exception:
-            pass
-
-    logger.info("🛑 Browser Playwright encerrado.")
+    logger.info("🛑 Bot do Telegram encerrado.")
 
 
 def main():

@@ -19,11 +19,11 @@ import requests
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
+import ml_offer
+import offer_comparator
 from database import DB_NAME, add_to_queue, get_config, update_config
 from ml_affiliate import clean_url
 from ml_social import build_ml_image_url
-import ml_offer
-import offer_comparator
 from shopee_service import ShopeeAffiliateAPI
 
 load_dotenv()
@@ -117,6 +117,62 @@ def _normalize_text(text: str) -> str:
         return ""
     nfkd = unicodedata.normalize("NFKD", text)
     return "".join(c for c in nfkd if not unicodedata.combining(c)).lower().strip()
+
+
+def _extract_product_type_key(title: str) -> str:
+    """Extrai o substantivo principal para barrar produtos do mesmo tipo no mesmo lote."""
+    if not title:
+        return ""
+    clean = _normalize_text(title)
+    clean = re.sub(r"\bair\s*fryer\b", "airfryer", clean)
+    clean = re.sub(r"\bpao\s+de\s+queijo\b", "paodequeijo", clean)
+    clean = re.sub(r"\bpanela\s+de\s+pressao\b", "panelapressao", clean)
+    clean = re.sub(r"\bfone\s+de\s+ouvido\b", "foneouvido", clean)
+    clean = re.sub(r"\bcaixa\s+de\s+som\b", "caixasom", clean)
+    clean = re.sub(r"\bpower\s*bank\b", "powerbank", clean)
+    clean = re.sub(r"\bwhey\s*protein\b", "whey", clean)
+
+    prefixes_to_skip = {
+        "kit",
+        "jogo",
+        "par",
+        "conjunto",
+        "combo",
+        "pack",
+        "caixa",
+        "super",
+        "mini",
+        "novo",
+        "nova",
+        "original",
+        "oferta",
+        "promocao",
+        "barato",
+        "lindo",
+        "linda",
+        "top",
+        "plus",
+        "max",
+        "pro",
+        "ultra",
+        "mega",
+        "pecas",
+        "pcs",
+        "un",
+        "unidades",
+        "litros",
+        "ml",
+        "kg",
+        "gramas",
+    }
+    words = re.findall(r"[a-z]{3,}", clean)
+    for w in words:
+        if w in prefixes_to_skip:
+            continue
+        if len(w) > 4 and w.endswith("s") and not w.endswith("is"):
+            w = w[:-1]
+        return w
+    return words[0] if words else ""
 
 
 def parse_csv_list(raw_csv: str | None) -> list[str]:
@@ -260,7 +316,6 @@ def _resolve_target_mlb_ids(
             elif selected_children:
                 for ch in selected_children:
                     resolved.append((ch["id"], f"{cat_name} › {ch['name']}"))
-            # Se o usuário desmarcou todas as subcategorias dessa categoria, não inclui
         elif cat_id:
             resolved.append((cat_id, cat_name))
 
@@ -295,7 +350,6 @@ class _MLAnonymousBrowser:
                 ],
             )
         except Exception:
-            # Fallback para o Chromium embutido do Playwright caso Chrome não esteja instalado
             self.browser = self._pw.chromium.launch(
                 headless=True,
                 args=[
@@ -745,7 +799,7 @@ def fetch_ml_best_sellers_candidates(
     seen_keys: set[str] = set()
 
     def _run_with_browser(br: _MLAnonymousBrowser):
-        # Se houver categorias/subcategorias selecionadas, sorteia até 3 delas para buscar em /mais-vendidos/{MLB_ID}
+        # Se houver categorias/subcategorias selecionadas, sorteia até 5 delas para buscar em /mais-vendidos/{MLB_ID}
         if target_pairs:
             chosen_pairs = random.sample(target_pairs, k=min(5, len(target_pairs)))
             for mlb_id, cat_label in chosen_pairs:
@@ -866,7 +920,6 @@ def fetch_ml_offers_candidates(
     seen_keys: set[str] = set()
 
     def _run_with_browser(br: _MLAnonymousBrowser):
-        # Monta a fila de consultas: combina URLs base com categorias/subcategorias sorteadas
         queries: list[tuple[str, str, str]] = []
         if target_pairs:
             chosen_pairs = random.sample(target_pairs, k=min(5, len(target_pairs)))
@@ -885,7 +938,6 @@ def fetch_ml_offers_candidates(
                 lbl = "ML: Oferta Relâmpago ⚡" if is_light else "ML: Ofertas"
                 queries.append((base_clean, lbl, "https://www.mercadolivre.com.br/"))
 
-        # Limita o total de páginas para manter a busca ágil
         pages_per_query = 1 if len(queries) > 4 else max(1, min(pages_per_run, 2))
 
         for q_url, cat_label, ref_url in queries:
@@ -1006,7 +1058,6 @@ def simulate_ml_offers_selection(
                 skipped_duplicates += 1
                 continue
 
-            # Trava de variedade por categoria no mesmo lote
             cat_base = (
                 re.sub(r"^ML[:\s⚡]+", "", item.get("category_name") or "")
                 .strip()
@@ -1015,8 +1066,7 @@ def simulate_ml_offers_selection(
             if cat_base and seen_batch_cats.get(cat_base, 0) >= max_per_cat:
                 continue
 
-            # Trava de mesmo tipo de produto (ex: não pegar 2 tênis no mesmo lote)
-            prod_type = ShopeeAffiliateAPI._extract_product_type_key(item["title"])
+            prod_type = _extract_product_type_key(item["title"])
             if prod_type and prod_type in seen_batch_types:
                 continue
 
@@ -1074,7 +1124,6 @@ def simulate_ml_offers_selection(
         if cb:
             final_items.append(cb.pop(0))
 
-    # Consolida contagem de categorias aceitas também das ofertas
     for it in offers_raw:
         c_lbl = it.get("category_name", "ML: Ofertas")
         accepted_cats[c_lbl] = accepted_cats.get(c_lbl, 0) + 1

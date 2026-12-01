@@ -9,6 +9,7 @@ import html
 import logging
 import requests
 
+from ai_copy_service import clean_product_title, prepend_ai_hook_to_message
 from ml_affiliate import (
     AffiliateSessionExpired,
     clean_url,
@@ -17,7 +18,6 @@ from ml_affiliate import (
     resolve_product_url,
 )
 from ml_social import SocialPageBlocked, fetch_social_product
-from ai_copy_service import clean_product_title, prepend_ai_hook_to_message
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +54,6 @@ def _build_offer_sync(raw_url: str, debug: bool = False) -> dict:
         "title": info.get("title"),
         "current_price": pix if pix is not None else price,
         "original_price": info.get("original_price"),
-        "rating": None,
-        "reviews_count": None,
-        "sales": None,
         "regular_price": price,
         "pix_price": pix,
         "price_note": "no Pix" if pix is not None else None,
@@ -110,7 +107,6 @@ def format_product_message(offer: dict, link: str | None = None) -> str:
     discount_label = (offer.get("discount_label") or "").strip()
     inst_text = offer.get("installments_text")
 
-    # Badge de desconto compacto na mesma linha do preço
     disc_badge = ""
     if discount_label:
         lbl = html.escape(discount_label.replace("!", "").strip())
@@ -151,7 +147,3 @@ def format_product_message(offer: dict, link: str | None = None) -> str:
             store="Mercado Livre",
         )
     return base_msg
-
-
-def preview_message(offer: dict) -> str:
-    return format_product_message(offer)

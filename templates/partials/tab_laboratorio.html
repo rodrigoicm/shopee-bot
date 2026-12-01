@@ -22,8 +22,9 @@
                         <div>
                             <h5 class="fw-bold mb-1">🧪 Laboratório de Curadoria — Shopee</h5>
                             <div class="small text-muted">
-                                Mix Shopee: <b>{{ shopee_cat_pct }}% Categorias</b> + <b>{{ shopee_gen_pct }}% Geral</b> |
-                                Categorias: <b>{{ available_shopee_cats_count }}</b> (Sync: {{ shopee_cats_updated_at }}) |
+                                Métodos ativos: <b>{{ shopee_active_methods_labels }}</b> |
+                                Faixa: <b>R$ {{ shopee_min_price }}–R$ {{ shopee_max_price }}</b> |
+                                Desc. ≥ <b>{{ shopee_min_discount }}%</b> | Com. ≥ <b>{{ shopee_min_commission }}%</b> |
                                 Termos bloqueados: <code>{{ shopee_blocked_terms_raw or blocked_terms_cfg or 'Nenhum' }}</code>
                             </div>
                         </div>
@@ -38,13 +39,19 @@
                 </div>
                 <form action="/shopee-lab/simulate" method="POST" class="row g-2 mb-3 p-3 bg-white rounded-3 shadow-sm">
                     <input type="hidden" name="selected_date" value="{{ current_date }}">
+                    <div class="col-md-12">
+                        <label class="small fw-bold text-primary">🎯 Métodos de Busca para Simular (marque para testar e salvar):</label>
+                        <div class="row g-1 p-2 bg-light border rounded">
+                            {{ shopee_methods_lab_html | safe }}
+                        </div>
+                    </div>
                     <div class="col-md-2">
                         <label class="small fw-bold">Qtd.</label>
                         <input type="number" name="sim_count" value="10" min="2" max="30" class="form-control form-control-sm">
                     </div>
                     <div class="col-md-8">
-                        <label class="small fw-bold">Categorias Desejadas (marque para filtrar e salvar)</label>
-                        <div class="row g-1 p-2 bg-light border rounded" style="max-height: 150px; overflow-y: auto;">
+                        <label class="small fw-bold">Categorias Desejadas (usado se "Categorias Marcadas" estiver ativo)</label>
+                        <div class="row g-1 p-2 bg-light border rounded" style="max-height: 140px; overflow-y: auto;">
                             {{ shopee_cat_lab_html | safe }}
                         </div>
                     </div>
@@ -63,10 +70,18 @@
                             <h5 class="fw-bold mb-1">🧪 Laboratório de Curadoria — Amazon</h5>
                             <div class="small text-muted">
                                 Fontes: <b>{{ amazon_deals_pct }}% Deals</b> + <b>{{ amazon_bestsellers_pct }}% Bestsellers</b> |
-                                Anti-repetição: <b>{{ amazon_hist_days }} dias</b> |
+                                Categorias: <b>{{ available_amazon_cats_count }}</b> (Sync: {{ amazon_cats_updated_at }}) |
+                                Fraldas Multi-Tamanho: <b>{{ 'Ativo' if amazon_auto_expand_diapers else 'Desativado' }}</b> |
                                 Termos bloqueados: <code>{{ blocked_terms_cfg or 'Nenhum' }}</code>
                             </div>
                         </div>
+                        <form action="/amazon/sync-categories" method="POST" class="m-0">
+                            <input type="hidden" name="selected_date" value="{{ current_date }}">
+                            <input type="hidden" name="return_tab" value="laboratorio">
+                            <button type="submit" class="btn btn-sm btn-outline-dark fw-semibold" {{ 'disabled' if not amazon_available else '' }}>
+                                🔄 Buscar/Atualizar Categorias da Amazon
+                            </button>
+                        </form>
                     </div>
                 </div>
                 <form action="/amazon-lab/simulate" method="POST" class="row g-2 mb-3 p-3 bg-white rounded-3 shadow-sm">
@@ -76,8 +91,8 @@
                         <input type="number" name="sim_count" value="10" min="2" max="30" class="form-control form-control-sm">
                     </div>
                     <div class="col-md-8">
-                        <label class="small fw-bold">Categorias</label>
-                        <div class="row g-1 p-2 bg-light border rounded" style="max-height: 130px; overflow-y: auto;">
+                        <label class="small fw-bold">Categorias Desejadas na Amazon (marque para filtrar e salvar)</label>
+                        <div class="row g-1 p-2 bg-light border rounded" style="max-height: 150px; overflow-y: auto;">
                             {{ amazon_cat_lab_html | safe if amazon_cat_lab_html else '<span class="text-muted small">Nenhuma categoria configurada.</span>' | safe }}
                         </div>
                     </div>

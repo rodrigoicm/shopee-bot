@@ -235,6 +235,167 @@ def process_link(url: str, debug: bool = False) -> dict:
     return {"product_url": cleaned, "affiliate_url": affiliate, "info": info}
 
 
+# ---------------------------------------------------------------------------
+# 4. Relatório de Vendas e Comissões (Dashboard de Afiliados ML)
+# ---------------------------------------------------------------------------
+ML_SALES_URL = (
+    "https://www.mercadolivre.com.br/affiliate-program/api/dashboard/sales/general"
+)
+
+
+def _map_ml_sale_status(raw_status: str | None) -> str:
+    st = (raw_status or "").strip().upper()
+    if st in ("APPROVED", "PAID", "COMPLETED", "AVAILABLE", "CONFIRMED"):
+        return "Concluído"
+    if st in ("CANCELED", "CANCELLED", "REJECTED", "REFUNDED", "RETURNED"):
+        return "Cancelado"
+    return "Pendente"
+
+
+def get_ml_sales_report(days: int = 15, max_pages: int = 15) -> dict:
+    """
+    Busca os pedidos e comissões do painel de Afiliados do Mercado Livre
+    no mesmo formato do relatório da Shopee para consolidar no Portal.
+    """
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    empty = {
+        "days": days,
+        "total_orders": 0,
+        "pending_orders": 0,
+        "completed_orders": 0,
+        "cancelled_orders": 0,
+        "total_gmv": 0.0,
+        "total_commission": 0.0,
+        "completed_commission": 0.0,
+        "pending_commission": 0.0,
+        "orders": [],
+    }
+
+    cookie = (os.environ.get("ML_AFFILIATE_COOKIE") or "").strip().strip("'\"")
+    csrf = (os.environ.get("ML_AFFILIATE_CSRF") or "").strip().strip("'\"")
+    apikey = (os.environ.get("ML_AFFILIATE_APIKEY") or "mude-me").strip().strip("'\"")
+
+    if not cookie or not csrf:
+        return empty
+
+    tz_br = timezone(timedelta(hours=-3))
+    end_dt = datetime.now(tz_br).replace(hour=0, minute=0, second=0, microsecond=0)
+    start_dt = end_dt - timedelta(days=max(1, int(days)))
+    time_range = (
+        f"{start_dt.strftime('%Y-%m-%dT00:00:00.000-03:00')}"
+        f"--{end_dt.strftime('%Y-%m-%dT00:00:00.000-03:00')}"
+    )
+
+    headers = {
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "apikey": apikey,
+        "cache-control": "no-cache, no-store, must-revalidate",
+        "referer": "https://www.mercadolivre.com.br/afiliados/dashboard",
+        "user-agent": USER_AGENT,
+        "x-csrf-token": csrf,
+        "cookie": cookie,
+    }
+
+    raw_items: list[dict] = []
+    page = 1
+    while page <= max_pages:
+        params = {
+            "filter_time_range": time_range,
+            "metric_tab": "general",
+            "type": "GENERAL",
+            "page": page,
+            "_t": int(time.time() * 1000),
+        }
+        resp = requests.get(ML_SALES_URL, headers=headers, params=params, timeout=20)
+        if resp.status_code in (401, 403):
+            raise AffiliateSessionExpired(
+                f"Sessão do afiliado ML recusada (HTTP {resp.status_code}). Atualize cookie/CSRF no .env."
+            )
+        resp.raise_for_status()
+        data = resp.json() if resp.text else {}
+
+        page_items = data.get("item_list") or []
+        if not page_items:
+            break
+        raw_items.extend(page_items)
+
+        total_results = int(data.get("total_results") or len(raw_items))
+        if len(raw_items) >= total_results:
+            break
+        page += 1
+
+    orders: list[dict] = []
+    pending_orders = 0
+    completed_orders = 0
+    cancelled_orders = 0
+    total_gmv = 0.0
+    total_commission = 0.0
+    completed_commission = 0.0
+    pending_commission = 0.0
+
+    for it in raw_items:
+        status_label = _map_ml_sale_status(it.get("status"))
+        sale_val = float(it.get("saleValue") or 0.0)
+        comm_val = float(it.get("commissionValue") or 0.0)
+        comm_pct = it.get("commissionPercentage")
+        units = int(it.get("saleUnits") or 1)
+        date_str = str(it.get("date") or "").strip()
+
+        sort_ts = 0.0
+        if date_str:
+            try:
+                sort_ts = datetime.strptime(date_str, "%d/%m/%Y").timestamp()
+            except Exception:
+                pass
+
+        if status_label == "Concluído":
+            completed_orders += 1
+            total_gmv += sale_val
+            total_commission += comm_val
+            completed_commission += comm_val
+        elif status_label == "Cancelado":
+            cancelled_orders += 1
+        else:
+            pending_orders += 1
+            total_gmv += sale_val
+            total_commission += comm_val
+            pending_commission += comm_val
+
+        prod_name = str(it.get("productName") or "Produto Mercado Livre").strip()
+        extra_tag = f" ({comm_pct}%)" if comm_pct else ""
+
+        orders.append(
+            {
+                "platform": "Mercado Livre",
+                "order_id": str(it.get("id") or ""),
+                "purchase_time": date_str or "—",
+                "sort_ts": sort_ts,
+                "items_summary": f"{prod_name}{extra_tag}",
+                "items_count": units,
+                "order_amount": sale_val,
+                "commission": comm_val,
+                "status_label": status_label,
+                "product_url": str(it.get("link") or ""),
+            }
+        )
+
+    return {
+        "days": days,
+        "total_orders": len(orders),
+        "pending_orders": pending_orders,
+        "completed_orders": completed_orders,
+        "cancelled_orders": cancelled_orders,
+        "total_gmv": round(total_gmv, 2),
+        "total_commission": round(total_commission, 2),
+        "completed_commission": round(completed_commission, 2),
+        "pending_commission": round(pending_commission, 2),
+        "orders": orders,
+    }
+
+
 if __name__ == "__main__":
     import sys
 

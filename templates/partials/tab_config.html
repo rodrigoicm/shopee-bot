@@ -83,15 +83,37 @@
                     <input type="hidden" name="selected_date" value="{{ current_date }}">
                     <input type="hidden" name="return_tab" value="config">
                     <div class="col-md-12"><h6 class="fw-bold mb-1">🟠 Configurações da Shopee</h6></div>
-                    <div class="col-md-4">
-                        <label class="small fw-bold">% Busca Geral (Top Ofertas)</label>
-                        <input type="number" min="0" max="100" name="shopee_general_pct" value="{{ shopee_gen_pct }}" class="form-control">
-                        <small class="text-muted">{{ shopee_cat_pct }}% virá das Categorias marcadas abaixo</small>
+
+                    <div class="col-md-12">
+                        <label class="small fw-bold text-primary mb-1">🎯 Métodos de Busca Ativos (distribuição igualitária e intercalada):</label>
+                        <div class="row g-2 p-3 bg-light border rounded">
+                            {{ shopee_methods_config_html | safe }}
+                        </div>
+                        <small class="text-muted">Se todos forem desmarcados, o robô usa automaticamente Maior Comissão + Top Ofertas.</small>
                     </div>
-                    <div class="col-md-8">
-                        <label class="small fw-bold">Palavras-chave extras para Busca Geral (opcional)</label>
-                        <input type="text" name="auto_keywords" value="{{ configs.get('auto_keywords', '') }}" placeholder="Ex: air fryer, kit ferramentas, tênis corrida" class="form-control">
+
+                    <div class="col-md-3">
+                        <label class="small fw-bold">Preço Mín. (R$)</label>
+                        <input type="number" min="0" step="1" name="shopee_min_price" value="{{ shopee_min_price }}" class="form-control">
                     </div>
+                    <div class="col-md-3">
+                        <label class="small fw-bold">Preço Máx. (R$)</label>
+                        <input type="number" min="0" step="1" name="shopee_max_price" value="{{ shopee_max_price }}" class="form-control">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="small fw-bold">Desconto Mín. (%)</label>
+                        <input type="number" min="0" max="90" name="shopee_min_discount" value="{{ shopee_min_discount }}" class="form-control">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="small fw-bold">Comissão Mín. (%)</label>
+                        <input type="number" min="0" max="50" step="0.5" name="shopee_min_commission" value="{{ shopee_min_commission }}" class="form-control">
+                    </div>
+
+                    <div class="col-md-12">
+                        <label class="small fw-bold">🔎 Palavras-chave extras (usado quando "Palavras-chave Extras" estiver marcado)</label>
+                        <input type="text" name="auto_keywords" value="{{ configs.get('auto_keywords', '') }}" placeholder="Ex: air fryer, kit ferramentas, ventilador" class="form-control">
+                    </div>
+
                     <div class="col-md-12">
                         <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-2">
                             <label class="small fw-bold text-success mb-0">
@@ -106,10 +128,12 @@
                         </div>
                         <input type="text" name="shopee_custom_categories" value="{{ shopee_custom_cats_str }}" placeholder="Outras categorias/nichos desejados (separados por vírgula)" class="form-control form-control-sm mt-2">
                     </div>
+
                     <div class="col-md-12">
                         <label class="small fw-bold text-danger">🚫 Termos Excluídos na Shopee (ex: almofada, capa, pelúcia):</label>
                         <input type="text" name="shopee_blocked_terms" value="{{ shopee_blocked_terms_raw }}" placeholder="Ex: almofada, capa de almofada, chaveiro, adesivo" class="form-control">
                     </div>
+
                     <div class="col-md-12 pt-2">
                         <button type="submit" class="btn fw-bold text-white px-4" style="background-color:#ee4d2d;">💾 Salvar Shopee</button>
                     </div>
@@ -189,6 +213,8 @@
             <!-- 4. AMAZON -->
             <div class="tab-pane fade {{ 'show active' if cfg_sub == 'amazon' else '' }}">
                 <form action="/update-amazon-config" method="POST" class="row g-3">
+                    <input type="hidden" name="selected_date" value="{{ current_date }}">
+                    <input type="hidden" name="return_tab" value="config">
                     <div class="col-md-12"><h6 class="fw-bold mb-1">🟠 Configurações da Amazon</h6></div>
                     <div class="col-md-4">
                         <label class="small fw-bold">% Deals dentro da Amazon</label>
@@ -199,7 +225,12 @@
                         <label class="small fw-bold">Histórico (dias)</label>
                         <input type="number" name="amazon_history_days" value="{{ amazon_hist_days }}" class="form-control">
                     </div>
-                    <div class="col-md-4"></div>
+                    <div class="col-md-4 d-flex align-items-end">
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" name="amazon_auto_expand_diapers" value="1" id="amzExpandDiapers" {{ 'checked' if amazon_auto_expand_diapers else '' }}>
+                            <label class="form-check-label small fw-bold" for="amzExpandDiapers">🧷 Expandir tamanhos de Fraldas (P/M/G/XG/XXG)</label>
+                        </div>
+                    </div>
                     <div class="col-md-6">
                         <label class="small fw-bold">URL Bestsellers</label>
                         <input type="url" name="amazon_bestsellers_url" value="{{ amazon_bestsellers_url }}" class="form-control">
@@ -209,8 +240,15 @@
                         <input type="url" name="amazon_deals_url" value="{{ amazon_deals_url }}" class="form-control">
                     </div>
                     <div class="col-md-12">
-                        <label class="small fw-bold text-success">✅ Categorias Amazon:</label>
-                        <div class="row g-2 p-3 bg-light border rounded">
+                        <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-2">
+                            <label class="small fw-bold text-success mb-0">
+                                ✅ Categorias Desejadas na Amazon ({{ available_amazon_cats_count }} disponíveis | Última sync: {{ amazon_cats_updated_at }}):
+                            </label>
+                            <button type="submit" formaction="/amazon/sync-categories" formmethod="POST" class="btn btn-sm btn-outline-dark fw-semibold" {{ 'disabled' if not amazon_available else '' }}>
+                                🔄 Buscar/Atualizar Categorias da Amazon
+                            </button>
+                        </div>
+                        <div class="row g-2 p-3 bg-light border rounded" style="max-height: 280px; overflow-y: auto;">
                             {{ amazon_cat_config_html | safe if amazon_cat_config_html else '<span class="text-muted small">Módulo não instalado</span>' | safe }}
                         </div>
                         <input type="text" name="custom_categories" value="{{ amazon_cat_extra_str }}" placeholder="Categorias extras (vírgula)" class="form-control form-control-sm mt-2">
