@@ -69,7 +69,7 @@
                         <div>
                             <h5 class="fw-bold mb-1">🧪 Laboratório de Curadoria — Amazon</h5>
                             <div class="small text-muted">
-                                Fontes: <b>{{ amazon_deals_pct }}% Deals</b> + <b>{{ amazon_bestsellers_pct }}% Bestsellers</b> |
+                                Coleta automática: <b>{{ amazon_deals_pct }}% Deals</b> + <b>{{ amazon_bestsellers_pct }}% Bestsellers</b> |
                                 Categorias: <b>{{ available_amazon_cats_count }}</b> (Sync: {{ amazon_cats_updated_at }}) |
                                 Fraldas Multi-Tamanho: <b>{{ 'Ativo' if amazon_auto_expand_diapers else 'Desativado' }}</b> |
                                 Termos bloqueados: <code>{{ blocked_terms_cfg or 'Nenhum' }}</code>
@@ -78,28 +78,39 @@
                         <form action="/amazon/sync-categories" method="POST" class="m-0">
                             <input type="hidden" name="selected_date" value="{{ current_date }}">
                             <input type="hidden" name="return_tab" value="laboratorio">
-                            <button type="submit" class="btn btn-sm btn-outline-dark fw-semibold" {{ 'disabled' if not amazon_available else '' }}>
+                            <button type="submit" class="btn btn-sm btn-outline-dark fw-semibold" {{ 'disabled' if not amazon_available or amazon_connection.blocked else '' }}>
                                 🔄 Buscar/Atualizar Categorias da Amazon
                             </button>
                         </form>
                     </div>
                 </div>
+                <div class="alert alert-light border small">
+                    <b>Filtros comerciais salvos:</b> Preço mínimo R$ {{ amazon_quality.get('min_price', 0) }} | Máximo {{ amazon_quality.get('max_price') or 'sem limite' }} | Desconto ≥ {{ amazon_quality.get('min_discount', 0) }}% | Nota ≥ {{ amazon_quality.get('min_rating', 0) }} | Avaliações ≥ {{ amazon_quality.get('min_reviews', 0) }} | Somente oficiais: {{ 'Sim' if amazon_quality.get('official_only') else 'Não' }}.
+                    <a href="/?tab=config&cfg_sub=amazon&selected_date={{ current_date }}" class="alert-link">Alterar configurações</a>.
+                    <div>Paginação JSON: {{ 'habilitada' if amazon_deals_pagination[0] else 'desativada' }}. Limite: {{ amazon_deals_pagination[1] }} páginas/categoria.</div>
+                </div>
                 <form action="/amazon-lab/simulate" method="POST" class="row g-2 mb-3 p-3 bg-white rounded-3 shadow-sm">
                     <input type="hidden" name="selected_date" value="{{ current_date }}">
                     <div class="col-md-2">
                         <label class="small fw-bold">Qtd.</label>
-                        <input type="number" name="sim_count" value="10" min="2" max="30" class="form-control form-control-sm">
+                        <input type="number" name="sim_count" value="{{ amazon_lab_count }}" min="2" max="30" class="form-control form-control-sm">
                     </div>
-                    <div class="col-md-8">
-                        <label class="small fw-bold">Categorias Desejadas na Amazon (marque para filtrar e salvar)</label>
-                        <div class="row g-1 p-2 bg-light border rounded" style="max-height: 150px; overflow-y: auto;">
+                    <div class="col-md-2">
+                        <label class="small fw-bold">% Deals (simulação)</label>
+                        <input type="number" name="sim_deals_pct" min="0" max="100" value="{{ amazon_lab_deals_pct }}" class="form-control form-control-sm" required>
+                        <small class="text-muted">Restante: Best Sellers</small>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="small fw-bold">Categorias Desejadas na Amazon (marque para filtrar apenas esta simulação)</label>
+                        <div class="p-2 bg-light border rounded" style="max-height: 240px; overflow-y: auto;">
                             {{ amazon_cat_lab_html | safe if amazon_cat_lab_html else '<span class="text-muted small">Nenhuma categoria configurada.</span>' | safe }}
                         </div>
                     </div>
                     <div class="col-md-2 d-flex align-items-end">
-                        <button type="submit" class="btn btn-warning fw-bold w-100" {{ 'disabled' if not amazon_available else '' }}>🔍 Simular Amazon</button>
+                        <button type="submit" class="btn btn-warning fw-bold w-100" {{ 'disabled' if not amazon_available or amazon_connection.blocked else '' }}>🔍 Simular Amazon</button>
                     </div>
                 </form>
+                {% if amazon_connection.blocked %}<div class="alert alert-warning small">Consultas suspensas. Atualize a página para conferir o estado antes de uma nova operação.</div>{% endif %}
                 {{ amazon_lab_results_html | safe }}
             </div>
 
@@ -132,7 +143,7 @@
                         <input type="number" name="sim_count" value="10" min="2" max="30" class="form-control form-control-sm">
                     </div>
                     <div class="col-md-8">
-                        <label class="small fw-bold">Categorias Desejadas no ML (marque para filtrar e salvar)</label>
+                        <label class="small fw-bold">Categorias Desejadas no ML (marque para filtrar apenas esta simulação)</label>
                         <div class="row g-1 p-2 bg-light border rounded" style="max-height: 150px; overflow-y: auto;">
                             {{ ml_cat_lab_html | safe }}
                         </div>

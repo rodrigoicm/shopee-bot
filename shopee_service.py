@@ -102,6 +102,7 @@ _PRODUCT_NODES_FIELDS = """
     productLink
     offerLink
     imageUrl
+    productCatIds
 """
 
 
@@ -426,6 +427,48 @@ class ShopeeAffiliateAPI:
             collected.extend(nodes)
         return collected
 
+    def get_offers_by_category(
+        self,
+        category_id: int,
+        page: int = 1,
+        limit: int = 50,
+    ) -> tuple[list[dict], bool]:
+
+        category_id = int(category_id)
+
+        if category_id <= 0:
+            return [], False
+
+        query = f"""
+        query {{
+            productOfferV2(
+                productCatId: {category_id},
+                sortType: 2,
+                page: {page},
+                limit: {limit}
+            ) {{
+                nodes {{
+                    {_PRODUCT_NODES_FIELDS}
+                }}
+                pageInfo {{
+                    page
+                    limit
+                    hasNextPage
+                }}
+            }}
+        }}
+        """
+
+        data = self._graphql_request(query)
+
+        conn = data.get("productOfferV2") or {}
+
+        nodes = conn.get("nodes") or []
+
+        has_next = bool((conn.get("pageInfo") or {}).get("hasNextPage", False))
+
+        return nodes, has_next
+
     def get_best_selling_offers(
         self, keyword: str | None = None, page: int = 1, limit: int = 50
     ) -> tuple[list[dict], bool]:
@@ -662,6 +705,147 @@ class ShopeeAffiliateAPI:
         if match_end_id:
             return int(match_end_id.group(1))
         return None
+
+    @staticmethod
+    def extract_pix_discount(
+        payload: dict,
+        expected_item_id: int,
+    ) -> dict | None:
+        from decimal import Decimal
+
+        def obj(value):
+            return value if isinstance(value, dict) else {}
+
+        def money(value):
+            if type(value) is not int or value <= 0:
+                return None
+
+            return Decimal(value) / Decimal("100000")
+
+        if not isinstance(payload, dict):
+            return None
+
+        if payload.get("error") not in (None, 0):
+            return None
+
+        data = obj(payload.get("data"))
+        item = obj(data.get("item"))
+
+        # Confirma a identidade do produto.
+        if item.get("item_id") != expected_item_id:
+            return None
+
+        if item.get("is_unavailable"):
+            return None
+
+        if item.get("currency") != "BRL":
+            return None
+
+        product_price = obj(data.get("product_price"))
+
+        final_info = obj(product_price.get("final_price_info"))
+
+        payment = obj(final_info.get("payment_channel_discount"))
+
+        pix = obj(payment.get("pix_discount"))
+
+        pix_discount = money(pix.get("discount_amount"))
+
+        # Produto sem desconto Pix.
+        if pix_discount is None:
+            return None
+
+        # Preço final já calculado pela Shopee.
+        price = obj(product_price.get("price"))
+
+        final_price = money(price.get("single_value"))
+
+        if final_price is None:
+            return None
+
+        # Identifica a variação vinculada ao desconto.
+        model_id = final_info.get("model_id")
+
+        models = item.get("models") or []
+
+        model = next(
+            (
+                m
+                for m in models
+                if isinstance(m, dict) and m.get("model_id") == model_id
+            ),
+            None,
+        )
+
+        if model is None:
+            return None
+
+        if (
+            model.get("has_stock") is not True
+            or model.get("is_grayout") is True
+            or model.get("is_clickable") is False
+        ):
+            return None
+
+        regular_price = money(model.get("price"))
+
+        original_price = money(model.get("price_before_discount"))
+
+        if regular_price is None:
+            return None
+
+        # Identifica o cupom de loja efetivamente
+        # considerado no preço final.
+        vouchers = obj(final_info.get("final_price_vouchers"))
+
+        shop_coupon = obj(vouchers.get("shop_voucher"))
+
+        shop_discount = money(shop_coupon.get("voucher_discount"))
+
+        shop_discount = shop_discount or Decimal("0")
+
+        # Nesta etapa, não considerar cupons adicionais
+        # cuja composição ainda não foi analisada.
+        if (
+            vouchers.get("platform_voucher")
+            or vouchers.get("ads_voucher")
+            or final_info.get("smart_bundle")
+        ):
+            return None
+
+        # Valida a composição do preço.
+        expected_price = regular_price - pix_discount - shop_discount
+
+        if abs(expected_price - final_price) > Decimal("0.01"):
+            return None
+
+        if not 0 < final_price < regular_price:
+            return None
+
+        final_discount_pct = None
+
+        if original_price and original_price > final_price:
+            final_discount_pct = round(
+                float((original_price - final_price) / original_price * 100),
+                2,
+            )
+
+        return {
+            "has_pix_discount": True,
+            "pix_price": float(final_price),
+            "pix_discount_amount": float(pix_discount),
+            "has_shop_coupon": shop_discount > 0,
+            "shop_coupon_code": shop_coupon.get("voucher_code"),
+            "shop_coupon_amount": float(shop_discount),
+            "regular_price": float(regular_price),
+            "original_price": (float(original_price) if original_price else None),
+            "final_discount_pct": final_discount_pct,
+            "model_id": model_id,
+            "model_name": model.get("name"),
+            "hint_text": final_info.get("hint_text"),
+            "item_id": item.get("item_id"),
+            "shop_id": item.get("shop_id"),
+        }
 
     def generate_persuasive_copy(
         self,

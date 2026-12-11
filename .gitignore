@@ -1,4 +1,33 @@
+# Ambientes virtuais
 venv/
-.env
+env/
+.venv/
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Banco de dados local e variáveis de ambiente (NUNCA comitar o .env!)
+*.db
+*.sqlite3
+.env
+.env.*
+
+# Sessões / Playwright / Bot
+shopee_bot_profile/
+debug/
+debug_*.png
+debug_*.json
+*.log
+
+# Sistema Operacional
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
