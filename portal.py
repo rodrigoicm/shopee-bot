@@ -1,8 +1,9 @@
-from fastapi import FastAPI, Request, Form, Query
+from fastapi import FastAPI, Request, Form, Query, HTTPException
 from fastapi.responses import RedirectResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import sqlite3
+import math
 import os
 import re
 import time
@@ -49,6 +50,15 @@ templates = Jinja2Templates(directory="templates")
 offer_comparator.ensure_comparator_configs()
 ml_auto.ensure_ml_auto_schema()
 ai_copy_service.ensure_ai_configs()
+
+
+def _safe_amazon_preview(message: str) -> str:
+    escaped = html.escape(message or "")
+    for tag in ("b", "i", "s"):
+        escaped = escaped.replace(f"&lt;{tag}&gt;", f"<{tag}>").replace(
+            f"&lt;/{tag}&gt;", f"</{tag}>"
+        )
+    return escaped
 
 
 def format_brl(val: float) -> str:
@@ -604,38 +614,95 @@ async def dashboard(
     ]
     amazon_target_cats_lower = {c.lower() for c in amazon_target_cats_list}
     amazon_cats_updated_at = configs.get(
-        "amazon_categories_updated_at", "Ainda não sincronizado (usando padrão)"
+        "amazon_categories_updated_at", "Ainda não sincronizado"
     )
 
     amazon_categories = (
         amazon_auto.get_available_amazon_categories() if AMAZON_AVAILABLE else {}
     )
+    if not amazon_categories:
+        amazon_cats_updated_at = "Sincronização inicial necessária"
     known_amazon_lower = {k.lower() for k in amazon_categories.keys()}
     amazon_cat_extra_str = ", ".join(
         c for c in amazon_target_cats_list if c.lower() not in known_amazon_lower
     )
 
-    amazon_cat_config_html = ""
-    amazon_cat_lab_html = ""
-    for idx, (slug, meta) in enumerate(amazon_categories.items()):
-        is_checked = "checked" if slug.lower() in amazon_target_cats_lower else ""
-        label_safe = html.escape(meta["label"])
-        amazon_cat_config_html += f"""
-        <div class="col-md-3 col-sm-6">
-            <div class="form-check">
-                <input class="form-check-input" type="checkbox" name="amazon_cat_checks" value="{slug}" id="amzCat{idx}" {is_checked}>
-                <label class="form-check-label small" for="amzCat{idx}">{label_safe}</label>
-            </div>
-        </div>
-        """
-        amazon_cat_lab_html += f"""
-        <div class="col-md-3 col-sm-6">
-            <div class="form-check">
-                <input class="form-check-input" type="checkbox" name="cats" value="{slug}" id="labAmzCat{idx}" {is_checked}>
-                <label class="form-check-label small" for="labAmzCat{idx}">{label_safe}</label>
-            </div>
-        </div>
-        """
+    last_lab = _PORTAL_CACHE.get("amazon_lab")
+    lab_selected = (
+        last_lab.get("requested_categories", [])
+        if last_lab is not None
+        else amazon_target_cats_list
+    )
+    amazon_lab_count = last_lab.get("requested_count", 10) if last_lab else 10
+    amazon_connection = (
+        amazon_auto.amazon_service.get_amazon_connection_status()
+        if AMAZON_AVAILABLE
+        else {"blocked": True}
+    )
+
+    def amazon_category_path(key):
+        labels, visited = [], set()
+        while key in amazon_categories and key not in visited:
+            visited.add(key)
+            meta = amazon_categories[key]
+            labels.append(meta.get("label", key))
+            key = meta.get("parent")
+        return " / ".join(reversed(labels))
+
+    def render_amazon_tree(name, prefix, selected):
+        children = {}
+        for key, meta in amazon_categories.items():
+            parent = meta.get("parent")
+            children.setdefault(
+                parent if parent in amazon_categories else None, []
+            ).append(key)
+        visited = set()
+
+        def render(key):
+            if key in visited:
+                return ""
+            visited.add(key)
+            meta = amazon_categories[key]
+            ident = f"{prefix}{len(visited)}"
+            checked = "checked" if key in selected else ""
+            label = html.escape(meta.get("label", key))
+            value = html.escape(key, quote=True)
+            control = f'<input class="form-check-input me-2" type="checkbox" name="{name}" value="{value}" id="{ident}" {checked}><label class="form-check-label small" for="{ident}">{label}</label>'
+            nested = "".join(
+                render(child)
+                for child in sorted(
+                    children.get(key, []),
+                    key=lambda k: amazon_categories[k]["label"].casefold(),
+                )
+            )
+            if nested:
+                opened = (
+                    "open"
+                    if checked
+                    or any(
+                        f'value="{html.escape(k, quote=True)}"' in nested
+                        for k in selected
+                    )
+                    else ""
+                )
+                return f'<details class="mb-1" {opened}><summary class="small">{label} ({len(children[key])})</summary><div class="ps-3"><div>{control} <small class="text-muted">(categoria ampla)</small></div>{nested}</div></details>'
+            return f'<div class="form-check ms-2 mb-1">{control}</div>'
+
+        result = "".join(
+            render(k)
+            for k in sorted(
+                children.get(None, []),
+                key=lambda k: amazon_categories[k]["label"].casefold(),
+            )
+        )
+        return result + "".join(
+            render(k) for k in amazon_categories if k not in visited
+        )
+
+    amazon_cat_config_html = render_amazon_tree(
+        "amazon_cat_checks", "amzCat", amazon_target_cats_lower
+    )
+    amazon_cat_lab_html = render_amazon_tree("cats", "labAmzCat", set(lab_selected))
 
     # ───────────── Alertas ─────────────
     alert_html = ""
@@ -1158,10 +1225,11 @@ async def dashboard(
             c_cat_label = amazon_categories.get(c_cat_slug, {}).get(
                 "label", c_cat_slug or "Geral"
             )
-            c_img = cand.get("image_url") or ""
+            c_img = html.escape(cand.get("image_url") or "", quote=True)
             c_url = cand.get(
                 "product_url", f"https://www.amazon.com.br/dp/{cand.get('asin')}"
             )
+            c_url = html.escape(c_url, quote=True)
             c_cur = (
                 format_brl(cand["current_price"]) if cand.get("current_price") else "—"
             )
@@ -1181,7 +1249,8 @@ async def dashboard(
                 else "<span class='badge bg-secondary ms-1'>Bestsellers</span>"
             )
             c_rating = (
-                f"⭐ {cand['rating']:.1f} ({cand.get('reviews', 0)})"
+                f"⭐ {cand['rating']:.1f}"
+                + (f" ({cand['reviews']})" if cand.get("reviews") is not None else "")
                 if cand.get("rating")
                 else ""
             )
@@ -1218,7 +1287,7 @@ async def dashboard(
                                 <form action="/amazon-lab/approve-one" method="POST" class="d-inline">
                                     <input type="hidden" name="item_index" value="{idx}">
                                     <input type="hidden" name="target_date" value="{current_date}">
-                                    <button type="submit" class="btn btn-sm btn-success fw-bold">✅ Enfileirar</button>
+                                    <button type="submit" class="btn btn-sm btn-success fw-bold" {"disabled" if amazon_connection["blocked"] else ""}>✅ Enfileirar</button>
                                 </form>
                             </div>
                         </div>
@@ -1232,13 +1301,42 @@ async def dashboard(
                                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                             </div>
                             <div class="modal-body">
-                                <div class="p-3 bg-light border rounded" style="white-space: pre-wrap;">{cand.get('preview_message', '')}</div>
+                                <div class="p-3 bg-light border rounded" style="white-space: pre-wrap;">{_safe_amazon_preview(cand.get('preview_message', ''))}</div>
                             </div>
                         </div>
                     </div>
                 </div>
             </div>
             """
+
+        preview_cards = []
+        for cand in amazon_lab_data.get("preview_items", []):
+            label = amazon_categories.get(cand.get("category_slug"), {}).get(
+                "label", "Categoria selecionada"
+            )
+            title = html.escape(str(cand.get("title") or "Produto Amazon"))
+            price = (
+                format_brl(cand["current_price"]) if cand.get("current_price") else "—"
+            )
+            preview_cards.append(f"""
+                <div class="col-md-6"><div class="card h-100 border-warning">
+                <div class="card-body">
+                    <span class="badge bg-warning text-dark">Prévia não validada</span>
+                    <small class="text-muted ms-2">{html.escape(str(label))}</small>
+                    <h6 class="mt-2">{title}</h6>
+                    <div class="fw-bold">{price}</div>
+                    <small>Preço da grade; disponibilidade, categoria individual e desconto não confirmados.</small>
+                    <div class="mt-2"><button class="btn btn-sm btn-secondary" disabled>Enfileiramento indisponível</button></div>
+                </div></div></div>
+            """)
+        preview_section = (
+            (
+                f'<details class="mt-4"><summary>Candidatos não consultados — não aprovados ({len(preview_cards)})</summary>'
+                f'<div class="row g-3">{"".join(preview_cards)}</div></details>'
+            )
+            if preview_cards
+            else ""
+        )
 
         acc_cats = amazon_lab_data.get("accepted_categories", {})
         acc_badges = (
@@ -1249,23 +1347,63 @@ async def dashboard(
             or "<span class='text-muted small'>Nenhuma</span>"
         )
 
+        connection = amazon_connection
+        connection_alert = ""
+        if connection["blocked"]:
+            reason = html.escape(str(connection.get("reason") or "Indisponível"))
+            detail = (
+                "Revisão manual necessária"
+                if connection.get("manual_review")
+                else f'Pausa restante na consulta: {connection["remaining_seconds"]}s (atualize a página para conferir)'
+            )
+            connection_alert = f'<div class="alert alert-warning">Amazon: {reason} — {detail}. Catálogo local preservado.</div>'
+        elif amazon_lab_data.get("connection_status", {}).get("blocked"):
+            connection_alert = '<div class="alert alert-warning">A última simulação foi interrompida por indisponibilidade da Amazon.</div>'
+        lab_metrics = amazon_lab_data.get("metrics", {})
+        reject_labels = {"sem_preco": "Sem preço", "faixa_preco": "Fora da faixa de preço",
+                         "desconto_insuficiente": "Desconto insuficiente", "rating_insuficiente": "Avaliação insuficiente",
+                         "reviews_insuficiente": "Poucas avaliações", "promocao_nao_confirmada": "Promoção não confirmada",
+                         "promocao_esgotada": "Promoção esgotada", "preco_promocional_alterado": "Preço promocional alterado"}
+        rejection_summary = " · ".join(f"{html.escape(reject_labels.get(k, k))}: {v}" for k, v in lab_metrics.get("quality_rejections", {}).items()) or "Nenhuma"
+        rules = amazon_lab_data.get("quality_rules", {})
+        rule_summary = (f"Preço R$ {rules.get('min_price', 0):g}–{rules.get('max_price', 0) or 'sem limite'} | "
+                        f"Desconto ≥ {rules.get('min_discount', 0):g}% | Nota ≥ {rules.get('min_rating', 0):g} | "
+                        f"Avaliações ≥ {rules.get('min_reviews', 0):g} | Somente oficiais: {'Sim' if rules.get('official_only') else 'Não'}") if rules else "Não registrado nesta execução"
+        rejected_rows = []
+        for cand in amazon_lab_data.get("quality_rejected_items", []):
+            title = html.escape(str(cand.get("title") or "Produto Amazon"))
+            reason = html.escape(reject_labels.get(cand.get("rejection_reason"), "Não aprovado"))
+            stage = html.escape(str(cand.get("rejection_stage", "")))
+            price = format_brl(cand["current_price"]) if cand.get("current_price") else "—"
+            rejected_rows.append(f"<tr><td>{title}</td><td>{price}</td><td>{reason}</td><td>{stage}</td></tr>")
+        rejected_section = (f'<details class="mt-4"><summary class="fw-bold">Amostra de produtos rejeitados ({len(rejected_rows)}, máximo 50)</summary><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Produto</th><th>Preço</th><th>Motivo</th><th>Etapa</th></tr></thead><tbody>{"".join(rejected_rows)}</tbody></table></div></details>') if rejected_rows else ""
+        approved_count = len(amazon_lab_data.get("items", []))
+        requested_count = amazon_lab_data.get("requested_count", 0)
+        result_alert = (f'<div class="alert alert-warning">Aprovados: {approved_count}/{requested_count}. Não serão incluídos produtos fora dos filtros para completar o lote.</div>' if approved_count < requested_count else f'<div class="alert alert-success">Aprovados: {approved_count}/{requested_count}.</div>')
+        deals_info = (f'<div class="mt-1">Deals: páginas lidas {lab_metrics.get("deals_pages", 0)} | Páginas JSON {lab_metrics.get("deals_json_pages", 0)} | Produtos brutos {lab_metrics.get("deals_raw", 0)} | Fora da seleção {lab_metrics.get("deals_outside", 0)} | Categorias sem caminho {lab_metrics.get("deals_unmapped", 0)} | Paginação JSON: {"interrompida" if lab_metrics.get("deals_json_stopped") else "habilitada" if lab_metrics.get("deals_json_enabled") else "desativada"}</div>' if amazon_lab_data.get("requested_deals_pct") else "<div>Deals desativados nesta simulação.</div>")
         amazon_lab_results_html = f"""
+        {connection_alert}
+        {result_alert}
         <div class="card mb-3 border-0 shadow-sm">
             <div class="card-body py-3">
                 <div class="row align-items-center">
                     <div class="col-md-9 small">
                         <div>
                             <b>⏱️ Tempo:</b> {amazon_lab_data.get('elapsed_ms', 0)} ms |
-                            <b>📦 Pool Deals:</b> {amazon_lab_data.get('raw_deals_count', 0)} |
-                            <b>📦 Pool Bestsellers:</b> {amazon_lab_data.get('raw_bestsellers_count', 0)} |
+                            <b>Solicitados:</b> {amazon_lab_data.get("requested_count", 0)} | <b>Coletados Deals / Bestsellers:</b> {amazon_lab_data.get("collected_deals_count", 0)} / {amazon_lab_data.get("collected_bestsellers_count", 0)} | <b>📦 Validados Deals:</b> {amazon_lab_data.get('raw_deals_count', 0)} |
+                            <b>📦 Validados Bestsellers:</b> {amazon_lab_data.get('raw_bestsellers_count', 0)} |
                             <b>🛡️ Repetidos Barrados:</b> {amazon_lab_data.get('skipped_duplicates', 0)}
                         </div>
-                        <div class="mt-1"><b>✅ Categorias lidas:</b> {acc_badges}</div>
+                        <div class="mt-1">Detalhes tentados: {amazon_lab_data.get("metrics", {}).get("detail_attempts", 0)}/{amazon_lab_data.get("metrics", {}).get("detail_budget", 0)} | Cache: {amazon_lab_data.get("metrics", {}).get("cache_hits", 0)} | Pré-aprovados comerciais: {lab_metrics.get("quality_preapproved", 0)} | Deduplicação prévia: {amazon_lab_data.get("metrics", {}).get("prefiltered", 0)} | Categoria não confirmada: {amazon_lab_data.get("metrics", {}).get("rejected_category", 0)} | Detalhes inválidos: {amazon_lab_data.get("metrics", {}).get("rejected_details", 0)}</div>
+                        <div class="mt-1"><b>Filtros da execução:</b> {html.escape(rule_summary)}</div>
+                        <div class="mt-1"><b>Rejeições comerciais:</b> {rejection_summary}</div>
+                        {deals_info}
+                        <div class="mt-1"><b>✅ Categorias aprovadas:</b> {acc_badges}</div>
                     </div>
                     <div class="col-md-3 text-end">
                         <form action="/amazon-lab/approve-all" method="POST">
                             <input type="hidden" name="target_date" value="{current_date}">
-                            <button type="submit" class="btn btn-warning fw-bold w-100" {"disabled" if not amazon_lab_data.get('items') else ""}>
+                            <button type="submit" class="btn btn-warning fw-bold w-100" {"disabled" if not amazon_lab_data.get('items') or connection["blocked"] else ""}>
                                 🚀 Enfileirar Todos ({len(amazon_lab_data.get('items', []))})
                             </button>
                         </form>
@@ -1273,7 +1411,10 @@ async def dashboard(
                 </div>
             </div>
         </div>
+        <h6>Ofertas aprovadas ({approved_count})</h6>
         <div class="row g-3">{amz_cards_html}</div>
+        {preview_section}
+        {rejected_section}
         """
 
     # ───────────── HTML: LABORATÓRIO ML ─────────────
@@ -1616,16 +1757,28 @@ async def dashboard(
             "custom_ml_cats_str": custom_ml_cats_str,
             "ml_lab_results_html": ml_lab_results_html,
             # Amazon
+            "amazon_quality": amazon_auto._quality_config() if AMAZON_AVAILABLE else {},
             "amazon_deals_pct": amazon_deals_pct,
             "amazon_bestsellers_pct": amazon_bestsellers_pct,
             "amazon_hist_days": amazon_hist_days,
             "amazon_bestsellers_url": amazon_bestsellers_url,
             "amazon_deals_url": amazon_deals_url,
+            "amazon_lab_count": amazon_lab_count,
+            "amazon_lab_deals_pct": last_lab.get("requested_deals_pct", amazon_deals_pct) if last_lab else amazon_deals_pct,
+            "amazon_deals_pagination": amazon_auto._deals_pagination_config() if AMAZON_AVAILABLE else (False, 3),
+            "amazon_connection": amazon_connection,
             "amazon_cat_config_html": amazon_cat_config_html,
             "amazon_cat_lab_html": amazon_cat_lab_html,
             "amazon_cat_extra_str": amazon_cat_extra_str,
             "amazon_lab_results_html": amazon_lab_results_html,
             "available_amazon_cats_count": len(amazon_categories),
+            "amazon_departments": dict(sorted(
+                (
+                    (key, {**meta, "label": amazon_category_path(key)})
+                    for key, meta in amazon_categories.items()
+                ),
+                key=lambda item: item[1]["label"].casefold(),
+            )),
             "amazon_cats_updated_at": amazon_cats_updated_at,
             "amazon_auto_expand_diapers": amazon_auto_expand_diapers,
             # Comparador / Anti-Repetição
@@ -1709,11 +1862,12 @@ async def sync_ml_categories_route(
 async def sync_amazon_categories_route(
     selected_date: str = Form(""),
     return_tab: str = Form("config"),
+    department: str = Form(""),
 ):
     count_synced = 0
     if AMAZON_AVAILABLE:
         cats_dict, ok = await asyncio.to_thread(
-            amazon_auto.fetch_dynamic_amazon_categories
+            amazon_auto.fetch_dynamic_amazon_categories, department
         )
         count_synced = len(cats_dict) if ok else 0
     if return_tab == "laboratorio":
@@ -1972,24 +2126,57 @@ async def amazon_lab_simulate(
     selected_date: str = Form(...),
     sim_count: int = Form(10),
     cats: list[str] = Form([]),
+    sim_deals_pct: int | None = Form(None),
 ):
+    redirect_url = (
+        "/?tab=laboratorio" "&lab_sub=amazon" f"&selected_date={selected_date}"
+    )
+
     if not AMAZON_AVAILABLE:
         return RedirectResponse(
-            url=f"/?tab=laboratorio&lab_sub=amazon&selected_date={selected_date}",
+            url=redirect_url,
             status_code=303,
         )
-    if cats:
-        update_config("amazon_target_categories", ", ".join(cats))
+
+    count = max(2, min(30, sim_count))
+
+    raw_deals_pct = get_config("amazon_bestsellers_pct")
+
+    try:
+        deals_pct = int(
+            raw_deals_pct if raw_deals_pct is not None and raw_deals_pct != "" else "60"
+        )
+    except (TypeError, ValueError):
+        deals_pct = 60
+
+    deals_pct = max(0, min(100, sim_deals_pct if sim_deals_pct is not None else deals_pct))
+
+    selected_cats = list(dict.fromkeys(cat.strip() for cat in cats if cat.strip()))
+
+    logging.getLogger(__name__).info(
+        "Amazon LAB: formulário recebido | "
+        "Quantidade=%s | Deals=%s%% | "
+        "Categorias=%s",
+        count,
+        deals_pct,
+        selected_cats,
+    )
 
     data = await asyncio.to_thread(
         amazon_auto.simulate_amazon_offers_selection,
-        max(2, min(30, sim_count)),
-        None,
-        cats if cats else None,
+        count=count,
+        deals_pct=deals_pct,
+        selected_categories=selected_cats,
     )
+
+    data["requested_count"] = count
+    data["submitted_categories"] = selected_cats
+    data["requested_deals_pct"] = deals_pct
+
     _PORTAL_CACHE["amazon_lab"] = data
+
     return RedirectResponse(
-        url=f"/?tab=laboratorio&lab_sub=amazon&selected_date={selected_date}",
+        url=redirect_url,
         status_code=303,
     )
 
@@ -2005,7 +2192,11 @@ async def amazon_lab_approve_one(
         )
     lab = _PORTAL_CACHE.get("amazon_lab")
     approved = 0
-    if lab and 0 <= item_index < len(lab["items"]):
+    if (
+        lab
+        and not amazon_auto.amazon_service.get_amazon_connection_status()["blocked"]
+        and 0 <= item_index < len(lab["items"])
+    ):
         cand = lab["items"][item_index]
         ok = await asyncio.to_thread(
             amazon_auto.convert_and_enqueue_amazon_item,
@@ -2036,6 +2227,8 @@ async def amazon_lab_approve_all(target_date: str = Form(...)):
     approved = 0
     if lab and lab.get("items"):
         for cand in list(lab["items"]):
+            if amazon_auto.amazon_service.get_amazon_connection_status()["blocked"]:
+                break
             ok = await asyncio.to_thread(
                 amazon_auto.convert_and_enqueue_amazon_item,
                 cand["asin"],
@@ -2046,7 +2239,7 @@ async def amazon_lab_approve_all(target_date: str = Form(...)):
             )
             if ok:
                 approved += 1
-        _PORTAL_CACHE["amazon_lab"] = None
+                lab["items"].remove(cand)
         _PORTAL_CACHE["comp"]["ts"] = 0.0
     return RedirectResponse(
         url=f"/?tab=laboratorio&lab_sub=amazon&selected_date={target_date}&ml_approved={approved}",
@@ -2189,6 +2382,36 @@ async def update_amazon_config(
     custom_categories: str = Form(""),
 ):
     form = await request.form()
+    # Validate all commercial filters before saving any configuration.
+    quality_values = {}
+    quality_fields = {"min_price": None, "max_price": None,
+                      "min_discount": 100, "min_rating": 5, "min_reviews": None}
+    if any("amazon_quality_" + key in form for key in quality_fields):
+        for key, maximum in quality_fields.items():
+            raw = form.get("amazon_quality_" + key)
+            try:
+                value = float(str(raw).replace(",", "."))
+                if (not math.isfinite(value) or value < 0 or
+                        (maximum is not None and value > maximum) or
+                        (key == "min_reviews" and not value.is_integer())):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail=f"Filtro Amazon inválido: {key}")
+            quality_values[key] = value
+        if quality_values["max_price"] and quality_values["max_price"] < quality_values["min_price"]:
+            raise HTTPException(status_code=422, detail="Preço máximo menor que o mínimo.")
+        quality_values["official_only"] = int(form.get("amazon_quality_official_only") == "1")
+    if "amazon_deals_max_pages" in form:
+        try:
+            pages = int(form.get("amazon_deals_max_pages"))
+            if not 1 <= pages <= 5:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Limite de páginas Deals inválido.")
+        update_config("amazon_deals_max_pages", str(pages))
+        update_config("amazon_deals_json_authorized", "1" if form.get("amazon_deals_json_authorized") == "1" else "0")
+    for key, value in quality_values.items():
+        update_config("amazon_quality_" + key, str(value))
     update_config(
         "amazon_bestsellers_pct",
         str(max(0, min(100, int(amazon_bestsellers_pct or 60)))),
@@ -2196,6 +2419,12 @@ async def update_amazon_config(
     update_config("amazon_bestsellers_url", amazon_bestsellers_url.strip())
     update_config("amazon_deals_url", amazon_deals_url.strip())
     update_config("amazon_history_days", str(max(1, int(amazon_history_days or 7))))
+    cache_enabled = form.get("amazon_product_cache_enabled") == "1"
+    update_config("amazon_product_cache_enabled", "1" if cache_enabled else "0")
+    if not cache_enabled:
+        from database import clear_amazon_product_cache
+
+        clear_amazon_product_cache()
     update_config(
         "amazon_auto_expand_diapers",
         "1" if amazon_auto_expand_diapers == "1" else "0",
@@ -2203,8 +2432,14 @@ async def update_amazon_config(
 
     selected_amz = form.getlist("amazon_cat_checks")
     extra_amz = [c.strip() for c in custom_categories.split(",") if c.strip()]
-    all_amz = selected_amz + [e for e in extra_amz if e not in selected_amz]
-    update_config("amazon_target_categories", ", ".join(all_amz))
+    allowed_amz = (
+        amazon_auto.get_available_amazon_categories() if AMAZON_AVAILABLE else {}
+    )
+    all_amz = list(
+        dict.fromkeys(c for c in selected_amz + extra_amz if c in allowed_amz)
+    )
+    if allowed_amz:
+        update_config("amazon_target_categories", ", ".join(all_amz))
 
     return RedirectResponse(
         url="/?tab=config&cfg_sub=amazon&saved_cfg=1", status_code=303

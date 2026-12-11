@@ -1319,61 +1319,121 @@ def generate_mixed_auto_offers_to_queue(
 
     t_total = time.perf_counter()
 
+    # Funções internas para isolar falhas (evita que o lote inteiro quebre)
+    def _fetch_amazon(qty: int) -> tuple[int, list[str]]:
+        if qty <= 0:
+            return 0, []
+        try:
+            from amazon_auto import generate_amazon_auto_offers_to_queue
+
+            res = generate_amazon_auto_offers_to_queue(qty, target_date)
+            return res.get("added", 0), res.get("fallbacks", [])
+        except Exception as e:
+            logger.error(f"⚠️ Erro isolado ao buscar Amazon: {e}")
+            return 0, []
+
+    def _fetch_shopee(qty: int) -> int:
+        if qty <= 0:
+            return 0
+        app_id = os.environ.get("SHOPEE_APP_ID")
+        app_secret = os.environ.get("SHOPEE_APP_SECRET")
+        if app_id and app_secret:
+            try:
+                api = ShopeeAffiliateAPI(app_id, app_secret)
+                return api.generate_auto_offers_to_queue(
+                    count=qty, target_date=target_date, keywords_csv=keywords_csv
+                )
+            except Exception as e:
+                logger.error(f"⚠️ Erro isolado ao buscar Shopee: {e}")
+        return 0
+
+    # 1. Tenta a Amazon primeiro
     t0 = time.perf_counter()
-    amazon_added = 0
-    amazon_fallbacks: list[str] = []
-    if amazon_target > 0:
-        from amazon_auto import generate_amazon_auto_offers_to_queue
+    amazon_added, amazon_fallbacks = _fetch_amazon(amazon_target)
+    amazon_missing = amazon_target - amazon_added
+    t_amz_1 = time.perf_counter() - t0
 
-        res = generate_amazon_auto_offers_to_queue(amazon_target, target_date)
-        amazon_added = res["added"]
-        amazon_fallbacks = res["fallbacks"]
-    t_amz = time.perf_counter() - t0
-
+    # 2. Tenta o Mercado Livre
     ml_added = 0
     t_ml_sim = 0.0
     t_ml_conv = 0.0
     if ml_target > 0:
         t0 = time.perf_counter()
-        sim = simulate_ml_offers_selection(count=ml_target + 3)
-        t_ml_sim = time.perf_counter() - t0
+        try:
+            sim = simulate_ml_offers_selection(count=ml_target + 3)
+            t_ml_sim = time.perf_counter() - t0
 
-        t0 = time.perf_counter()
-        for cand in sim["items"]:
-            if ml_added >= ml_target:
-                break
-            if convert_and_enqueue_ml_item(
-                cand["product_url"],
-                target_date,
-                cand.get("category_name", "ML: Automático"),
-                0,
-                cand,
-            ):
-                ml_added += 1
-        t_ml_conv = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            for cand in sim["items"]:
+                if ml_added >= ml_target:
+                    break
+                if convert_and_enqueue_ml_item(
+                    cand["product_url"],
+                    target_date,
+                    cand.get("category_name", "ML: Automático"),
+                    0,
+                    cand,
+                ):
+                    ml_added += 1
+            t_ml_conv = time.perf_counter() - t0
+        except Exception as e:
+            logger.error(f"⚠️ Erro isolado ao buscar ML: {e}")
 
+    ml_missing = ml_target - ml_added
+
+    # 3. Shopee compensa o que o ML não conseguiu (mas NÃO a falha da Amazon ainda)
     t0 = time.perf_counter()
-    missing = (amazon_target - amazon_added) + (ml_target - ml_added)
-    shopee_actual = shopee_target + missing
-    shopee_added = 0
-    if shopee_actual > 0:
-        app_id = os.environ.get("SHOPEE_APP_ID")
-        app_secret = os.environ.get("SHOPEE_APP_SECRET")
-        if app_id and app_secret:
-            api = ShopeeAffiliateAPI(app_id, app_secret)
-            shopee_added = api.generate_auto_offers_to_queue(
-                count=shopee_actual,
-                target_date=target_date,
-                keywords_csv=keywords_csv,
-            )
+    shopee_actual = shopee_target + ml_missing
+    shopee_added = _fetch_shopee(shopee_actual)
     t_shp = time.perf_counter() - t0
 
+    # 4. RETRY DA AMAZON (Opção A - tenta novamente no mesmo ciclo)
+    t_amz_2 = 0.0
+    if amazon_missing > 0:
+        import amazon_service
+
+        status = amazon_service.get_amazon_connection_status()
+
+        # Só tenta de novo se não for um bloqueio manual (CAPTCHA real)
+        if not status.get("manual_review"):
+            if status.get("blocked"):
+                wait_sec = status.get("remaining_seconds", 0) + 2
+                logger.info(
+                    f"⏳ Amazon bloqueada. Aguardando {wait_sec}s para tentar novamente {amazon_missing} ofertas..."
+                )
+                time.sleep(wait_sec)
+
+            logger.info(
+                f"🔄 Retry Amazon: tentando buscar as {amazon_missing} ofertas que faltaram..."
+            )
+            t0 = time.perf_counter()
+            extra_amz, extra_fall = _fetch_amazon(amazon_missing)
+            t_amz_2 = time.perf_counter() - t0
+
+            amazon_added += extra_amz
+            amazon_fallbacks.extend(extra_fall)
+            amazon_missing -= extra_amz
+        else:
+            logger.warning(
+                "⚠️ Amazon em revisão manual (CAPTCHA). Desistindo da Amazon neste ciclo."
+            )
+
+    # 5. Se a Amazon falhou definitivamente, repassa a cota para a Shopee não desperdiçar o lote
+    if amazon_missing > 0:
+        logger.info(
+            f"🔄 Repassando {amazon_missing} ofertas da Amazon para a Shopee..."
+        )
+        t0 = time.perf_counter()
+        shopee_added += _fetch_shopee(amazon_missing)
+        t_shp += time.perf_counter() - t0
+
+    # 6. Intercala a fila para não enviar tudo da mesma loja em sequência
     if sum([shopee_added, amazon_added, ml_added]) > 1:
         _interleave_pending_auto_queue(target_date)
 
     logger.info(
         f"⏱️ [TIMING LOTE] Total={time.perf_counter() - t_total:.1f}s | "
-        f"Amazon={t_amz:.1f}s | ML_Busca={t_ml_sim:.1f}s | "
+        f"Amazon={t_amz_1 + t_amz_2:.1f}s | ML_Busca={t_ml_sim:.1f}s | "
         f"ML_Conv+IA={t_ml_conv:.1f}s ({ml_added} itens) | "
         f"Shopee={t_shp:.1f}s ({shopee_added} itens)"
     )

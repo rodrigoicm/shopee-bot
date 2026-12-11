@@ -123,7 +123,7 @@
                                 🔄 Buscar/Atualizar Categorias da Shopee
                             </button>
                         </div>
-                        <div class="row g-2 p-3 bg-light border rounded" style="max-height: 280px; overflow-y: auto;">
+                        <div class="p-3 bg-light border rounded" style="max-height: 380px; overflow-y: auto;">
                             {{ shopee_cat_checkboxes_html | safe }}
                         </div>
                         <input type="text" name="shopee_custom_categories" value="{{ shopee_custom_cats_str }}" placeholder="Outras categorias/nichos desejados (separados por vírgula)" class="form-control form-control-sm mt-2">
@@ -239,19 +239,72 @@
                         <label class="small fw-bold">URL Deals</label>
                         <input type="url" name="amazon_deals_url" value="{{ amazon_deals_url }}" class="form-control">
                     </div>
+                    <div class="col-md-4">
+                        <label class="small fw-bold">Máximo de páginas por categoria Deals</label>
+                        <input type="number" min="1" max="5" name="amazon_deals_max_pages" value="{{ amazon_deals_pagination[1] }}" class="form-control" required>
+                    </div>
+                    <div class="col-md-8 d-flex align-items-center">
+                        <div class="form-check">
+                            <input type="checkbox" class="form-check-input" id="amzDealsJson" name="amazon_deals_json_authorized" value="1" {{ 'checked' if amazon_deals_pagination[0] else '' }}>
+                            <label for="amzDealsJson" class="form-check-label small fw-bold">Habilitar paginação JSON (somente se autorizado pela Amazon)</label>
+                            <div class="small text-muted">Desativada por padrão. A primeira página direcionada é consultada normalmente. Sem cookies; não repete bloqueios.</div>
+                        </div>
+                    </div>
+                    <div class="col-12"><hr><h6 class="fw-bold mb-1">Qualidade das ofertas Amazon</h6><small class="text-muted">Aplicado ao laboratório e à coleta automática. Zero desativa cada limite. Desconto calculado sobre o preço de referência, não sobre histórico.</small></div>
+                    <div class="col-md-4">
+                        <label class="small fw-bold" for="amz_quality_min_price">Preço mínimo (R$)</label>
+                        <input type="number" id="amz_quality_min_price" name="amazon_quality_min_price" min="0" step="0.01" value="{{ amazon_quality.get('min_price', 10) }}" class="form-control" required>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="small fw-bold" for="amz_quality_max_price">Preço máximo (R$)</label>
+                        <input type="number" id="amz_quality_max_price" name="amazon_quality_max_price" min="0" step="0.01" value="{{ amazon_quality.get('max_price', 0) }}" class="form-control" required>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="small fw-bold" for="amz_quality_min_discount">Desconto mínimo (%)</label>
+                        <input type="number" id="amz_quality_min_discount" name="amazon_quality_min_discount" min="0" max="100" step="0.1" value="{{ amazon_quality.get('min_discount', 15) }}" class="form-control" required>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="small fw-bold" for="amz_quality_min_rating">Avaliação mínima (0–5)</label>
+                        <input type="number" id="amz_quality_min_rating" name="amazon_quality_min_rating" min="0" max="5" step="0.1" value="{{ amazon_quality.get('min_rating', 4) }}" class="form-control" required>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="small fw-bold" for="amz_quality_min_reviews">Mínimo de avaliações</label>
+                        <input type="number" id="amz_quality_min_reviews" name="amazon_quality_min_reviews" min="0" step="1" value="{{ amazon_quality.get('min_reviews', 20) }}" class="form-control" required>
+                    </div>
+                    <div class="col-md-12">
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" name="amazon_quality_official_only" value="1" id="amzQualityOfficial" {{ 'checked' if amazon_quality.get('official_only') else '' }}>
+                            <label class="form-check-label fw-bold" for="amzQualityOfficial">Somente promoções oficiais ativas</label>
+                        </div>
+                        <small class="text-muted">Deals exigem promoção ativa. Com esta opção ligada, Best Sellers sem evidência de promoção também são descartados. A quantidade final pode ser menor que a solicitada.</small>
+                    </div>
                     <div class="col-md-12">
                         <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-2">
                             <label class="small fw-bold text-success mb-0">
                                 ✅ Categorias Desejadas na Amazon ({{ available_amazon_cats_count }} disponíveis | Última sync: {{ amazon_cats_updated_at }}):
                             </label>
+                            <select name="department" class="form-select form-select-sm w-auto" aria-label="Departamento para sincronizar">
+                                <option value="">Todos os departamentos (nível inicial)</option>
+                                {% for key, meta in amazon_departments.items() %}
+                                <option value="{{ key }}">Subcategorias: {{ meta.label }}</option>
+                                {% endfor %}
+                            </select>
                             <button type="submit" formaction="/amazon/sync-categories" formmethod="POST" class="btn btn-sm btn-outline-dark fw-semibold" {{ 'disabled' if not amazon_available else '' }}>
                                 🔄 Buscar/Atualizar Categorias da Amazon
                             </button>
                         </div>
-                        <div class="row g-2 p-3 bg-light border rounded" style="max-height: 280px; overflow-y: auto;">
-                            {{ amazon_cat_config_html | safe if amazon_cat_config_html else '<span class="text-muted small">Módulo não instalado</span>' | safe }}
+                        <div class="p-3 bg-light border rounded" style="max-height: 380px; overflow-y: auto;">
+                            {{ amazon_cat_config_html | safe if amazon_cat_config_html else '<span class="text-muted small">Nenhum catálogo sincronizado. Clique em Buscar/Atualizar.</span>' | safe }}
                         </div>
+                        <small class="text-muted">Marcar uma categoria ampla não marca automaticamente suas subcategorias. Expanda para escolher nós específicos.</small>
                         <input type="text" name="custom_categories" value="{{ amazon_cat_extra_str }}" placeholder="Categorias extras (vírgula)" class="form-control form-control-sm mt-2">
+                    </div>
+                    <div class="col-md-12">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="amazon_product_cache_enabled" value="1" id="amzCacheEnabled" {{ 'checked' if configs.get('amazon_product_cache_enabled') == '1' else '' }}>
+                            <label class="form-check-label" for="amzCacheEnabled">Cache de prévias por 5 minutos (ative somente se autorizado a armazenar esses dados)</label>
+                        </div>
+                        <small class="text-muted">Preço e categoria serão revalidados antes de enfileirar. Desativar limpa o cache.</small>
                     </div>
                     <div class="col-md-12 pt-2">
                         <button type="submit" class="btn btn-dark fw-bold px-4">💾 Salvar Amazon</button>

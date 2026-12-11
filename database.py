@@ -1,3 +1,6 @@
+import json
+import time
+from contextlib import closing
 import sqlite3
 from datetime import datetime, timezone, timedelta
 
@@ -45,6 +48,12 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
+    cursor.execute("""CREATE TABLE IF NOT EXISTS amazon_product_cache (
+        asin TEXT NOT NULL, category_slug TEXT NOT NULL,
+        validated_at REAL NOT NULL, payload_json TEXT NOT NULL,
+        PRIMARY KEY (asin, category_slug)
+    )""")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_amazon_cache_time ON amazon_product_cache(validated_at)")
     default_configs = {
         "start_time": "08:00",
         "end_time": "22:00",
@@ -57,10 +66,11 @@ def init_db():
 
     # ── Configs da Amazon (defaults seguros para retrocompat) ──
     amazon_configs = {
+        "amazon_product_cache_enabled": "0",
         "amazon_auto_enabled": "0",  # (A) desligado até ativar
         "mix_amazon_pct": "0",  # (A) mantém 60/40
         "amazon_bestsellers_pct": "60",  # % de DEALS dentro da Amazon (label invertido)
-        "amazon_target_categories": "eletronicos, celulares, cozinha, casa, beleza, ferramentas",
+        "amazon_target_categories": "",
         "amazon_bestsellers_url": "https://www.amazon.com.br/gp/bestsellers",
         "amazon_deals_url": "https://www.amazon.com.br/blackfriday",
     }
@@ -75,6 +85,8 @@ def init_db():
             "INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)", (key, val)
         )
 
+    cursor.execute("DELETE FROM amazon_product_cache WHERE validated_at <= ?", (time.time() - 300,))
+    cursor.execute("DELETE FROM amazon_product_cache WHERE NOT EXISTS (SELECT 1 FROM config WHERE key='amazon_product_cache_enabled' AND value='1')")
     conn.commit()
     conn.close()
 
@@ -204,3 +216,36 @@ def delete_offer(offer_id: int):
     cursor.execute("DELETE FROM queue WHERE id = ?", (offer_id,))
     conn.commit()
     conn.close()
+
+
+# Cache opcional de prévia. Não é fonte de preço para publicação.
+_AMAZON_CACHE_TTL = 300
+
+
+def get_amazon_cached_product(asin: str, category_slug: str) -> dict | None:
+    if get_config("amazon_product_cache_enabled") != "1":
+        return None
+    try:
+        with closing(sqlite3.connect(DB_NAME, timeout=5)) as conn, conn:
+            conn.execute("DELETE FROM amazon_product_cache WHERE validated_at <= ?", (time.time() - _AMAZON_CACHE_TTL,))
+            row = conn.execute("SELECT payload_json FROM amazon_product_cache WHERE asin=? AND category_slug=? AND validated_at>?", (asin, category_slug, time.time() - _AMAZON_CACHE_TTL)).fetchone()
+        data = json.loads(row[0]) if row else None
+        return data if isinstance(data, dict) and data.get("is_available") and data.get("current_price") else None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+
+
+def save_amazon_cached_product(asin: str, category_slug: str, data: dict) -> None:
+    if get_config("amazon_product_cache_enabled") != "1" or not data.get("is_available") or not data.get("current_price"):
+        return
+    try:
+        with closing(sqlite3.connect(DB_NAME, timeout=5)) as conn, conn:
+            conn.execute("DELETE FROM amazon_product_cache WHERE validated_at <= ?", (time.time() - _AMAZON_CACHE_TTL,))
+            conn.execute("INSERT OR REPLACE INTO amazon_product_cache VALUES (?, ?, ?, ?)", (asin, category_slug, time.time(), json.dumps(data, ensure_ascii=False)))
+    except (sqlite3.Error, ValueError, TypeError):
+        pass
+
+
+def clear_amazon_product_cache():
+    with closing(sqlite3.connect(DB_NAME, timeout=5)) as conn, conn:
+        conn.execute("DELETE FROM amazon_product_cache")
