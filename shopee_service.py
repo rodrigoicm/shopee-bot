@@ -1,3 +1,5 @@
+from collections import Counter, deque
+from shopee_categories import load_catalog, resolve_selection, matches_category
 import hashlib
 import math
 import time
@@ -7,11 +9,14 @@ import json
 import asyncio
 import random
 import logging
+import sqlite3
+import threading
+from contextlib import closing
 import html as html_lib
 import unicodedata
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
-from database import add_to_queue, is_offer_recent, get_config, update_config
+from database import DB_NAME, add_to_queue, is_offer_recent, get_config, update_config
 from requests.adapters import HTTPAdapter
 from offer_comparator import (
     is_product_recently_used_or_blocked,
@@ -19,6 +24,9 @@ from offer_comparator import (
 )
 
 logger = logging.getLogger(__name__)
+_LAB_HISTORY_KEY = "shopee_lab_discovery_history_v1"
+_LAB_HISTORY_LOCK = threading.Lock()
+
 cuiaba_tz = timezone(timedelta(hours=-4))
 
 SHOPEE_SEARCH_METHODS = {
@@ -98,6 +106,7 @@ _PRODUCT_NODES_FIELDS = """
     commissionRate
     ratingStar
     sales
+    shopId
     shopName
     productLink
     offerLink
@@ -137,57 +146,16 @@ class ShopeeAffiliateAPI:
 
     @staticmethod
     def get_available_shopee_categories() -> dict:
-        """Retorna as categorias da Shopee, buscando do cache do banco ou da API pública."""
         try:
-            cached_json = get_config("shopee_cached_categories_json")
-            if cached_json:
-                data = json.loads(cached_json)
-                if data and isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return SHOPEE_CATEGORIES
+            return load_catalog()
+        except (ValueError, KeyError, TypeError, OSError):
+            return {}
 
     @staticmethod
     def fetch_dynamic_shopee_categories() -> dict:
-        """Busca a árvore oficial de categorias da Shopee Brasil e atualiza o cache."""
-        try:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            }
-            resp = requests.get(
-                "https://shopee.com.br/api/v4/pages/get_category_tree",
-                headers=headers,
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                cats = data.get("data", {}).get("category_list", [])
-                result = {}
-                for c in cats:
-                    c_name = c.get("display_name")
-                    c_id = c.get("catid")
-                    children = c.get("children") or []
-                    sub_names = [
-                        ch.get("display_name")
-                        for ch in children
-                        if ch.get("display_name")
-                    ]
-                    if c_name:
-                        result[c_name] = {
-                            "catid": c_id,
-                            "label": c_name,
-                            "subterms": sub_names if sub_names else [c_name],
-                        }
-                if result:
-                    update_config(
-                        "shopee_cached_categories_json",
-                        json.dumps(result, ensure_ascii=False),
-                    )
-                    return result
-        except Exception as e:
-            logger.warning(f"⚠️ Erro ao atualizar árvore dinâmica da Shopee: {e}")
-        return SHOPEE_CATEGORIES
+        from shopee_categories import sync_catalog
+
+        return sync_catalog()
 
     @staticmethod
     def _extract_product_type_key(title: str) -> str:
@@ -265,7 +233,106 @@ class ShopeeAffiliateAPI:
         factor = f"{self.app_id}{timestamp}{payload}{self.app_secret}"
         return hashlib.sha256(factor.encode("utf-8")).hexdigest()
 
+    def _discovery_key(self, key):
+        trace = getattr(self, "_curation_trace", None) or {}
+        return f"shopee_lab_{key.removeprefix('shopee_')}" if trace.get("scope") == "lab" else key
+
+    def _discovery_value(self, key, default=""):
+        scoped = self._discovery_key(key)
+        value = get_config(scoped)
+        if not value and scoped != key:
+            value = get_config(key)  # migrate the old shared cursor on first use
+            if value:
+                update_config(scoped, value)
+        return value or default
+
+    def _discovery_page(self, key, maximum, default=1):
+        try:
+            value = int(self._discovery_value(key, str(default)))
+        except (TypeError, ValueError):
+            value = default
+        return value if 1 <= value <= maximum else 1
+
+    def _discovery_save(self, key, value):
+        update_config(self._discovery_key(key), str(value))
+
+    @staticmethod
+    def _load_lab_history():
+        try:
+            data = json.loads(get_config(_LAB_HISTORY_KEY) or "[]")
+            if not isinstance(data, list):
+                return []
+            return [r for r in data[-5:] if isinstance(r, dict) and isinstance(r.get("selected_ids"), list) and isinstance(r.get("pages"), list)]
+        except (ValueError, TypeError):
+            return []
+
+    @staticmethod
+    def _save_lab_history(selected_ids, pages):
+        # Single bounded SQLite value, independent of queue/publication history.
+        with _LAB_HISTORY_LOCK:
+            history = ShopeeAffiliateAPI._load_lab_history()
+            history.append({"selected_ids": sorted(selected_ids), "pages": pages[-100:]})
+            update_config(_LAB_HISTORY_KEY, json.dumps(history[-5:], separators=(",", ":")))
+
     def _graphql_request(
+        self, query: str, timeout: float = 12.0, max_retries: int = 1
+    ) -> dict:
+        """Record actual responses during a harvest; manual operations are unchanged."""
+        trace = getattr(self, "_curation_trace", None)
+        entry = trace.get("active") if trace is not None else None
+        if entry is None:
+            return self._graphql_request_impl(query, timeout, max_retries)
+        operation = re.search(r"\b(productOfferV2|shopOfferV2)\s*\(", query)
+        operation = operation.group(1) if operation else "other"
+        page = re.search(r"\bpage\s*:\s*(\d+)", query)
+        category = re.search(r"\bmatchId\s*:\s*(\d+)", query)
+        record = {"operation": operation, "page": int(page.group(1)) if page else None, "status": "erro"}
+        if category:
+            record["category_id"] = int(category.group(1))
+        entry["calls"] += 1
+        started = time.perf_counter()
+        try:
+            data = self._graphql_request_impl(query, timeout, max_retries)
+            conn = data.get(operation) if isinstance(data, dict) else None
+            nodes = conn.get("nodes") if isinstance(conn, dict) else None
+            if not isinstance(nodes, list):
+                entry["errors"] += 1
+                record["status"] = "erro"
+                return {}
+            record["status"] = "ok" if nodes else "vazio"
+            record["received"] = len(nodes)
+            if not nodes:
+                entry["empty_responses"] += 1
+            if operation == "productOfferV2":
+                entry["received"] += len(nodes)
+                ids = {iid for node in nodes if isinstance(node, dict) and (iid := self._curation_item_id(node.get("itemId")))}
+                trace["received_ids"].update(ids)
+                entry["received_ids"].update(ids)
+                # Compare only different pages of the same query family, not different categories or keywords.
+                shop = re.search(r"\bshopId\s*:\s*(\d+)", query)
+                keyword = re.search(r'\bkeyword\s*:\s*("(?:[^"\\]|\\.)*")', query)
+                keyword_value = json.loads(keyword.group(1)) if keyword else ""
+                stream = "|".join((entry["key"], str(category.group(1)) if category else "", str(shop.group(1)) if shop else "", keyword_value.casefold()))
+                if keyword_value:
+                    record["keyword"] = keyword_value
+                if shop:
+                    record["shop_id"] = shop.group(1)
+                if page:
+                    p = int(page.group(1))
+                    previous = trace["page_sets"].setdefault(stream, {})
+                    baseline = set().union(*(v for k, v in previous.items() if k != p))
+                    overlap = len(ids & baseline)
+                    record.update({"unique_ids": len(ids), "comparison_ids": len(baseline),
+                                   "overlap_ids": overlap, "new_page_ids": len(ids - baseline),
+                                   "overlap_pct": round(100 * overlap / len(ids), 1) if ids and baseline else None})
+                    previous.setdefault(p, set()).update(ids)
+                    trace["page_records"].append({"stream": stream, "page": p, "ids": sorted(ids)})
+            return data
+        finally:
+            record["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            entry["queries"].append(record)
+
+    def _graphql_request_impl(
         self, query: str, timeout: float = 12.0, max_retries: int = 1
     ) -> dict:
         payload_str = json.dumps({"query": query})
@@ -279,6 +346,9 @@ class ShopeeAffiliateAPI:
             }
 
             try:
+                trace = getattr(self, "_curation_trace", None)
+                if trace is not None and trace.get("active") is not None:
+                    trace["active"]["http_attempts"] += 1
                 resp = self._session.post(
                     self.GRAPHQL_URL,
                     data=payload_str.encode("utf-8"),
@@ -350,9 +420,9 @@ class ShopeeAffiliateAPI:
             }}
         }}"""
         data = self._graphql_request(query)
-        conn_data = data.get("productOfferV2", {})
-        nodes = conn_data.get("nodes", [])
-        has_next = bool(conn_data.get("pageInfo", {}).get("hasNextPage", False))
+        conn_data = (data or {}).get("productOfferV2") or {}
+        nodes = conn_data.get("nodes") or []
+        has_next = bool((conn_data.get("pageInfo") or {}).get("hasNextPage", False))
         return nodes, has_next
 
     def get_high_commission_offers(
@@ -365,9 +435,9 @@ class ShopeeAffiliateAPI:
             }}
         }}"""
         data = self._graphql_request(query)
-        conn_data = data.get("productOfferV2", {})
-        nodes = conn_data.get("nodes", [])
-        has_next = bool(conn_data.get("pageInfo", {}).get("hasNextPage", False))
+        conn_data = (data or {}).get("productOfferV2") or {}
+        nodes = conn_data.get("nodes") or []
+        has_next = bool((conn_data.get("pageInfo") or {}).get("hasNextPage", False))
         return nodes, has_next
 
     def get_key_seller_offers(
@@ -380,9 +450,9 @@ class ShopeeAffiliateAPI:
             }}
         }}"""
         data = self._graphql_request(query)
-        conn_data = data.get("productOfferV2", {})
-        nodes = conn_data.get("nodes", [])
-        has_next = bool(conn_data.get("pageInfo", {}).get("hasNextPage", False))
+        conn_data = (data or {}).get("productOfferV2") or {}
+        nodes = conn_data.get("nodes") or []
+        has_next = bool((conn_data.get("pageInfo") or {}).get("hasNextPage", False))
         return nodes, has_next
 
     def get_random_partner_shop_offers(
@@ -391,14 +461,19 @@ class ShopeeAffiliateAPI:
         limit_per_shop: int = 15,
         blocked_terms: list[str] | None = None,
     ) -> list[dict]:
-        shop_page = random.randint(1, 5)
+        shop_key = "shopee_partner_shop_next_page"
+        shop_page = self._discovery_page(shop_key, 5)
         query_shops = f"""query {{
             shopOfferV2(shopType: [1, 4], isKeySeller: true, sortType: 2, page: {shop_page}, limit: 20) {{
                 nodes {{ shopId shopName }}
+                pageInfo {{ page limit hasNextPage }}
             }}
         }}"""
         data = self._graphql_request(query_shops)
-        shops = (data.get("shopOfferV2") or {}).get("nodes") or []
+        shop_conn = data.get("shopOfferV2") or {}
+        shops = shop_conn.get("nodes") or []
+        if isinstance(shop_conn.get("nodes"), list):
+            self._discovery_save(shop_key, shop_page + 1 if (shop_conn.get("pageInfo") or {}).get("hasNextPage") and shop_page < 5 else 1)
         if not shops:
             return []
 
@@ -417,13 +492,22 @@ class ShopeeAffiliateAPI:
             shop_id = sh.get("shopId")
             if not shop_id:
                 continue
+            shop_id = self._curation_item_id(shop_id)
+            if not shop_id:
+                continue
+            product_key = f"shopee_partner_products_next_page_{shop_id}"
+            product_page = self._discovery_page(product_key, 3)
             q_prod = f"""query {{
-                productOfferV2(shopId: {shop_id}, sortType: 2, page: 1, limit: {limit_per_shop}) {{
+                productOfferV2(shopId: {shop_id}, sortType: 2, page: {product_page}, limit: {limit_per_shop}) {{
                     nodes {{ {_PRODUCT_NODES_FIELDS} }}
+                    pageInfo {{ page limit hasNextPage }}
                 }}
             }}"""
             p_data = self._graphql_request(q_prod)
-            nodes = (p_data.get("productOfferV2") or {}).get("nodes") or []
+            product_conn = p_data.get("productOfferV2") or {}
+            nodes = product_conn.get("nodes") or []
+            if isinstance(product_conn.get("nodes"), list):
+                self._discovery_save(product_key, product_page + 1 if (product_conn.get("pageInfo") or {}).get("hasNextPage") and product_page < 3 else 1)
             collected.extend(nodes)
         return collected
 
@@ -433,41 +517,47 @@ class ShopeeAffiliateAPI:
         page: int = 1,
         limit: int = 50,
     ) -> tuple[list[dict], bool]:
-
-        category_id = int(category_id)
-
-        if category_id <= 0:
+        trace = getattr(self, "_curation_trace", None) or {}
+        catalog = trace.get("category_catalog")
+        if catalog is None:
+            catalog = load_catalog()
+        category = catalog.get(str(category_id))
+        if not category or category["level"] > 3:
             return [], False
-
-        query = f"""
-        query {{
-            productOfferV2(
-                productCatId: {category_id},
-                sortType: 2,
-                page: {page},
-                limit: {limit}
-            ) {{
-                nodes {{
-                    {_PRODUCT_NODES_FIELDS}
-                }}
-                pageInfo {{
-                    page
-                    limit
-                    hasNextPage
-                }}
+        page = max(1, int(page))
+        if category["level"] == 1:
+            params = f"listType: 3, matchId: {category['id']}"
+            limit = min(20, max(1, int(limit)))
+        else:
+            params = f"listType: 4, matchId: {category['id']}, sortType: 1"
+            limit = min(50, max(1, int(limit)))
+        query = f"""query {{
+            productOfferV2({params}, page: {page}, limit: {limit}) {{
+                nodes {{ {_PRODUCT_NODES_FIELDS} }}
+                pageInfo {{ page limit hasNextPage }}
             }}
-        }}
-        """
-
-        data = self._graphql_request(query)
-
-        conn = data.get("productOfferV2") or {}
-
-        nodes = conn.get("nodes") or []
-
-        has_next = bool((conn.get("pageInfo") or {}).get("hasNextPage", False))
-
-        return nodes, has_next
+        }}"""
+        data = self._graphql_request(query, max_retries=0)
+        conn = (data or {}).get("productOfferV2")
+        if not isinstance(conn, dict) or not isinstance(conn.get("nodes"), list):
+            raise RuntimeError(
+                f"Falha GraphQL na categoria {category_id}, página {page}"
+            )
+        raw = conn["nodes"]
+        nodes = [
+            o for o in raw if isinstance(o, dict) and matches_category(o, category)
+        ]
+        trace = getattr(self, "_curation_trace", None)
+        if trace is not None and trace.get("active") is not None:
+            trace["active"]["rejections"]["categoria_incompativel"] += len(raw) - len(nodes)
+        logger.info(
+            "Shopee categoria %s página %s: %s recebidos, %s compatíveis",
+            category_id,
+            page,
+            len(raw),
+            len(nodes),
+        )
+        return nodes, bool(raw and (conn.get("pageInfo") or {}).get("hasNextPage"))
 
     def get_best_selling_offers(
         self, keyword: str | None = None, page: int = 1, limit: int = 50
@@ -485,9 +575,9 @@ class ShopeeAffiliateAPI:
             }}
         }}"""
         data = self._graphql_request(query)
-        conn_data = data.get("productOfferV2", {})
-        nodes = conn_data.get("nodes", [])
-        has_next = bool(conn_data.get("pageInfo", {}).get("hasNextPage", False))
+        conn_data = (data or {}).get("productOfferV2") or {}
+        nodes = conn_data.get("nodes") or []
+        has_next = bool((conn_data.get("pageInfo") or {}).get("hasNextPage", False))
         return nodes, has_next
 
     async def extract_shopee_video_fast(self, browser, product_url: str) -> str | None:
@@ -941,36 +1031,49 @@ class ShopeeAffiliateAPI:
             f"👉 {aff_link}"
         )
 
+    @staticmethod
+    def _curation_item_id(value) -> str | None:
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            return None
+        value = str(value).strip()
+        if not value.isdecimal() or len(value) > 32:
+            return None
+        return str(int(value)) if int(value) > 0 else None
+
+    def _quality_rejection(
+        self, offer: dict, min_price: float, max_price: float,
+        min_discount: float, min_commission: float,
+    ) -> str | None:
+        try:
+            price = float(offer.get("priceMin") or 0)
+            price_max = float(offer.get("priceMax") or price)
+            discount = float(offer.get("priceDiscountRate") or 0)
+            raw_comm = float(offer.get("commissionRate") or 0)
+            commission = self._commission_to_pct(raw_comm)
+            rating = float(offer.get("ratingStar") or 0)
+            sales = float(offer.get("sales") or 0)
+            if not all(math.isfinite(n) for n in (price, price_max, discount, raw_comm, commission, rating, sales)):
+                return "dados_invalidos"
+            if price <= 0 or (price_max and price_max < price) or not 0 <= discount <= 100 or not 0 <= commission <= 100 or not 0 <= rating <= 5 or sales < 0 or not sales.is_integer() or not discount.is_integer():
+                return "dados_invalidos"
+        except (TypeError, ValueError, OverflowError):
+            return "dados_invalidos"
+        if min_price > 0 and price < min_price:
+            return "preco_abaixo"
+        if max_price > 0 and price > max_price:
+            return "preco_acima"
+        if discount < min_discount:
+            return "desconto_insuficiente"
+        if commission < min_commission:
+            return "comissao_insuficiente"
+        return None
+
     def _passes_quality_filters(
-        self,
-        offer: dict,
-        min_price: float,
-        max_price: float,
-        min_discount: float,
-        min_commission: float,
-        relax_level: int = 0,
+        self, offer: dict, min_price: float, max_price: float,
+        min_discount: float, min_commission: float, relax_level: int = 0,
     ) -> bool:
-        """
-        Níveis de relaxamento progressivo (sem chamadas extras à API):
-          0 = estrito (preço mín/máx + desconto + comissão)
-          1 = relaxa comissão
-          2 = relaxa comissão + desconto
-          3 = relaxa comissão + desconto + preço máximo (mantém apenas preço mínimo)
-        """
-        price_val = float(offer.get("priceMin") or 0)
-        if min_price > 0 and price_val < min_price:
-            return False
-        if relax_level < 3 and max_price > 0 and price_val > max_price:
-            return False
-        if relax_level < 2 and min_discount > 0:
-            disc_val = float(offer.get("priceDiscountRate") or 0)
-            if disc_val < min_discount:
-                return False
-        if relax_level < 1 and min_commission > 0:
-            comm_pct = self._commission_to_pct(offer.get("commissionRate"))
-            if comm_pct < min_commission:
-                return False
-        return True
+        # Signature kept for compatibility. Commercial filters are never relaxed.
+        return self._quality_rejection(offer, min_price, max_price, min_discount, min_commission) is None
 
     def _harvest_by_methods(
         self,
@@ -983,134 +1086,194 @@ class ShopeeAffiliateAPI:
         keywords_csv: str,
         blocked_terms: list[str] | None = None,
         stats_out: dict | None = None,
+        simulation_history: list[dict] | None = None,
     ) -> tuple[list[dict], list[dict]]:
-        """
-        Coleta ofertas apenas dos métodos marcados (checkboxes), aplica filtros de qualidade
-        com relaxamento progressivo em memória e faz distribuição igualitária + intercalada.
-        """
+        previous = getattr(self, "_curation_trace", None)
+        page_sets = {}
+        history = simulation_history or []
+        for run in history:
+            for record in run["pages"]:
+                if isinstance(record, dict) and isinstance(record.get("stream"), str) and isinstance(record.get("page"), int) and isinstance(record.get("ids"), list):
+                    page_sets.setdefault(record["stream"], {}).setdefault(record["page"], set()).update(str(i) for i in record["ids"])
+        self._curation_trace = {"active": None, "received_ids": set(), "scope": "lab" if simulation_history is not None else "auto",
+                                "page_sets": page_sets, "page_records": [], "history": history,
+                                "history_ids": {str(i) for run in history for i in run["selected_ids"]}}
+        try:
+            return self._harvest_by_methods_impl(
+                count, target_date, dedup_days, dedup_threshold, active_methods,
+                categories_csv, keywords_csv, blocked_terms, stats_out,
+            )
+        finally:
+            self._curation_trace = previous
+
+    def _harvest_by_methods_impl(
+        self,
+        count: int,
+        target_date: str,
+        dedup_days: int,
+        dedup_threshold: float,
+        active_methods: list[str],
+        categories_csv: str,
+        keywords_csv: str,
+        blocked_terms: list[str] | None = None,
+        stats_out: dict | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """Collect independently, apply strict filters, allocate only actual final slots."""
+        started = time.perf_counter()
+        trace = self._curation_trace
+        count = max(0, int(count))
+        history_ids = trace["history_ids"]
+
+        def novel_count(pool):
+            return sum(self._curation_item_id(o.get("itemId")) not in history_ids for o in pool)
         min_price = float(get_config("shopee_min_price") or "15")
         max_price = float(get_config("shopee_max_price") or "350")
         min_discount = float(get_config("shopee_min_discount") or "10")
         min_commission = float(get_config("shopee_min_commission") or "5")
-
-        keywords = [k.strip() for k in (keywords_csv or "").split(",") if k.strip()]
-        methods = [m for m in active_methods if m in SHOPEE_SEARCH_METHODS]
-        if "keywords" in methods and not keywords:
-            methods.remove("keywords")
+        keywords = list(dict.fromkeys(k.strip() for k in (keywords_csv or "").split(",") if k.strip()))
+        methods = list(dict.fromkeys(m for m in active_methods if m in SHOPEE_SEARCH_METHODS))
         if not methods:
             methods = ["high_commission", "top_offers"]
-
+        shuffled_methods = list(methods)
+        random.shuffle(shuffled_methods)
+        per_method_quota = max(2, math.ceil(count / len(methods)) + 1)
+        method_stats = {
+            m: {"key": m, "label": SHOPEE_SEARCH_METHODS[m], "target": count // len(methods) + (i < count % len(methods)),
+                "calls": 0, "http_attempts": 0, "errors": 0, "empty_responses": 0,
+                "received": 0, "received_ids": set(), "rejections": Counter(),
+                "queries": [], "elapsed_ms": 0, "unavailable_reason": ""}
+            for i, m in enumerate(shuffled_methods)
+        }
         preloaded_profiles = load_recent_queue_profiles(days=dedup_days)
-        seen_ids: set[int] = set()
-        seen_product_types: set[str] = set()
-        accepted_titles: list[str] = []
-        all_raw_backup: list[dict] = []
+        # Same query and URL/ID checks as database.is_offer_recent(), but one snapshot per run.
+        # Recheck selected offers immediately before automatic enqueue below.
+        cutoff_date = (datetime.now(cuiaba_tz) - timedelta(days=dedup_days)).strftime("%Y-%m-%d")
+        with closing(sqlite3.connect(DB_NAME)) as conn:
+            if target_date:
+                rows = conn.execute("SELECT product_url FROM queue WHERE target_date >= ? OR target_date = ?", (cutoff_date, target_date)).fetchall()
+            else:
+                rows = conn.execute("SELECT product_url FROM queue WHERE target_date >= ?", (cutoff_date,)).fetchall()
+        recent_urls = [row[0] for row in rows if row[0]]
+        recent_url_set = set(recent_urls)
+        seen_by_method = {m: set() for m in methods}
+        # Cache expensive history checks across methods, not the candidate's ownership.
+        history_cache = {}
         blocked_list = blocked_terms or []
-        skipped_dups = 0
-        accepted_buckets_count: dict[str, int] = {}
 
-        per_method_quota = max(2, math.ceil(count / max(1, len(methods))) + 1)
-
-        def _collect_dedup_candidates(
-            nodes: list[dict],
-            bucket_label: str,
-            method_key: str,
-            max_keep: int = 25,
-        ) -> list[dict]:
-            nonlocal skipped_dups
-            kept: list[dict] = []
-            for offer in nodes:
-                if len(kept) >= max_keep:
-                    break
-                item_id = offer.get("itemId")
-                if not item_id or item_id in seen_ids:
+        def _collect_dedup_candidates(nodes, bucket_label, method_key):
+            kept = []
+            reject = method_stats[method_key]["rejections"]
+            for raw_offer in nodes:
+                if not isinstance(raw_offer, dict):
+                    reject["dados_invalidos"] += 1
                     continue
-                seen_ids.add(item_id)
-
-                product_name = (offer.get("productName") or "").strip()
-                if not product_name:
+                iid = self._curation_item_id(raw_offer.get("itemId"))
+                title = raw_offer.get("productName")
+                if not iid or not isinstance(title, str) or not title.strip():
+                    reject["dados_invalidos"] += 1
                     continue
-
-                if self._is_title_blocked(product_name, blocked_list):
-                    skipped_dups += 1
+                if iid in seen_by_method[method_key]:
+                    reject["duplicado_no_metodo"] += 1
                     continue
-
-                if self._is_title_blocked(offer.get("shopName") or "", blocked_list):
-                    skipped_dups += 1
+                # Deduplicate inside a source, never reserve IDs globally here.
+                seen_by_method[method_key].add(iid)
+                title = title.strip()
+                shop = raw_offer.get("shopName") or ""
+                if not isinstance(shop, str):
+                    reject["dados_invalidos"] += 1
                     continue
-
-                offer["_source_bucket"] = bucket_label
+                if self._is_title_blocked(title, blocked_list) or self._is_title_blocked(shop, blocked_list):
+                    reject["termo_bloqueado"] += 1
+                    continue
+                reason = self._quality_rejection(raw_offer, min_price, max_price, min_discount, min_commission)
+                if reason:
+                    reject[reason] += 1
+                    continue
+                product_url = raw_offer.get("productLink") or raw_offer.get("offerLink")
+                if not isinstance(product_url, str) or not product_url.strip():
+                    reject["link_ausente"] += 1
+                    continue
+                key = (iid, title, product_url)
+                if key not in history_cache:
+                    if product_url in recent_url_set or any(iid in url for url in recent_urls):
+                        history_cache[key] = "produto_recente"
+                    else:
+                        duplicate, _ = is_product_recently_used_or_blocked(
+                            candidate_title=title, candidate_url=product_url,
+                            days=dedup_days, threshold=dedup_threshold,
+                            extra_accepted_titles=[], preloaded_db_profiles=preloaded_profiles,
+                        )
+                        history_cache[key] = "similaridade_historico" if duplicate else None
+                if history_cache[key]:
+                    reject[history_cache[key]] += 1
+                    continue
+                # Keep a separate dictionary for each method: source labels must not overwrite each other.
+                offer = dict(raw_offer)
+                offer["priceDiscountRate"] = int(float(offer.get("priceDiscountRate") or 0))
+                offer["sales"] = int(float(offer.get("sales") or 0))
                 offer["_source_method"] = method_key
-                all_raw_backup.append(offer)
-
-                product_url = (
-                    offer.get("productLink")
-                    or offer.get("offerLink")
-                    or f"https://shopee.com.br/product/0/{item_id}"
-                )
-
-                if is_offer_recent(
-                    product_url,
-                    item_id=item_id,
-                    days=dedup_days,
-                    target_date=target_date,
-                ):
-                    skipped_dups += 1
-                    continue
-
-                is_dup, _ = is_product_recently_used_or_blocked(
-                    candidate_title=product_name,
-                    candidate_url=product_url,
-                    days=dedup_days,
-                    threshold=dedup_threshold,
-                    extra_accepted_titles=accepted_titles,
-                    preloaded_db_profiles=preloaded_profiles,
-                )
-                if is_dup:
-                    skipped_dups += 1
-                    continue
-
+                offer["_source_bucket"] = bucket_label
                 kept.append(offer)
             return kept
 
         # 1. Coleta enxuta por método ativo
         raw_candidates_by_method: dict[str, list[dict]] = {m: [] for m in methods}
-        shuffled_methods = list(methods)
-        random.shuffle(shuffled_methods)
+
+        def _collect_ranked_pages(method_key, bucket_label, fetch_page, page_pool, limit=50, max_calls=3):
+            # Rotate independently by method; a full raw page is not a full eligible pool.
+            cursor_key = f"shopee_method_next_page_{method_key}"
+            page = self._discovery_page(cursor_key, page_pool)
+            entry = method_stats[method_key]
+            pool = raw_candidates_by_method[method_key]
+            queried = set()
+            # At most three logical queries per method (existing HTTP retry policy applies).
+            # Keep the existing query parameters, limits and commercial/history filters.
+            for _ in range(max_calls):
+                if page in queried:
+                    break
+                queried.add(page)
+                previous_errors = entry["errors"]
+                nodes, has_next = fetch_page(page=page, limit=limit)
+                if entry["errors"] > previous_errors:
+                    # Do not interpret an API failure as exhaustion or advance the cursor.
+                    if entry["queries"]:
+                        entry["queries"][-1].update({"next_page": page, "cursor_reason": "erro: cursor preservado"})
+                    logger.warning("[SHOPEE][%s][%s] página %s falhou; cursor preservado", method_key.upper(), trace["scope"], page)
+                    break
+                random.shuffle(nodes)
+                approved = _collect_dedup_candidates(nodes, bucket_label, method_key)
+                pool.extend(approved)
+                next_page = page + 1 if has_next and page < page_pool else 1
+                self._discovery_save(cursor_key, next_page)
+                if entry["queries"]:
+                    entry["queries"][-1]["next_page"] = next_page
+                    entry["queries"][-1]["cursor_reason"] = "avanço" if next_page > page else ("limite do rodízio" if has_next else "fim informado pela API")
+                logger.info(
+                    "[SHOPEE][%s] Página %s: %s recebidos, %s elegíveis novos, "
+                    "%s/%s candidatos; próxima página %s",
+                    method_key.upper(), page, len(nodes), len(approved),
+                    len(pool), per_method_quota, next_page,
+                )
+                if novel_count(pool) >= per_method_quota or next_page in queried:
+                    break
+                page = next_page
+            random.shuffle(pool)
 
         for m_key in shuffled_methods:
+            trace["active"] = method_stats[m_key]
+            started_method = time.perf_counter()
             if m_key == "top_offers":
-                nodes, _ = self.get_top_performing_offers(
-                    page=random.randint(1, 15), limit=50
-                )
-                if not nodes:
-                    nodes, _ = self.get_top_performing_offers(page=1, limit=50)
-                random.shuffle(nodes)
-                raw_candidates_by_method[m_key].extend(
-                    _collect_dedup_candidates(nodes, "Top Ofertas", m_key)
+                _collect_ranked_pages(
+                    m_key, "Top Ofertas", self.get_top_performing_offers, 15
                 )
 
             elif m_key == "high_commission":
-                nodes, _ = self.get_high_commission_offers(
-                    page=random.randint(1, 10), limit=50
-                )
-                if not nodes:
-                    nodes, _ = self.get_high_commission_offers(page=1, limit=50)
-                random.shuffle(nodes)
-                raw_candidates_by_method[m_key].extend(
-                    _collect_dedup_candidates(nodes, "Maior Comissão", m_key)
+                _collect_ranked_pages(
+                    m_key, "Maior Comissão", self.get_high_commission_offers, 10
                 )
 
             elif m_key == "key_sellers":
-                nodes, _ = self.get_key_seller_offers(
-                    page=random.randint(1, 8), limit=50
-                )
-                if not nodes:
-                    nodes, _ = self.get_key_seller_offers(page=1, limit=50)
-                random.shuffle(nodes)
-                raw_candidates_by_method[m_key].extend(
-                    _collect_dedup_candidates(nodes, "Key Sellers", m_key)
-                )
+                _collect_ranked_pages(m_key, "Key Sellers", self.get_key_seller_offers, 3, limit=20, max_calls=2)
 
             elif m_key == "partner_shops":
                 nodes = self.get_random_partner_shop_offers(
@@ -1124,144 +1287,323 @@ class ShopeeAffiliateAPI:
                 )
 
             elif m_key == "categories":
-                dynamic_categories = self.get_available_shopee_categories()
-                raw_categories = [
-                    c.strip() for c in (categories_csv or "").split(",") if c.strip()
-                ]
-                if not raw_categories:
-                    raw_categories = list(dynamic_categories.keys())[:3]
-
-                cats_to_sample = max(2, min(5, per_method_quota + 1))
-                if len(raw_categories) > cats_to_sample:
-                    raw_categories = random.sample(raw_categories, k=cats_to_sample)
-
-                for cat in raw_categories:
-                    cat_match = next(
-                        (
-                            v
-                            for k, v in dynamic_categories.items()
-                            if k.lower() == cat.lower()
-                        ),
-                        None,
-                    )
-                    subterms = (
-                        list(cat_match["subterms"])
-                        if (cat_match and cat_match.get("subterms"))
-                        else [cat]
-                    )
-                    term = random.choice(subterms)
-                    chosen_page = random.randint(1, 8)
-                    nodes, _ = self.get_best_selling_offers(
-                        keyword=term, page=chosen_page, limit=50
-                    )
-                    if not nodes and chosen_page != 1:
-                        nodes, _ = self.get_best_selling_offers(
-                            keyword=term, page=1, limit=50
-                        )
-                    if not nodes:
+                try:
+                    catalog = load_catalog()
+                    selected, unresolved = resolve_selection((categories_csv or "").split(","), catalog)
+                    trace["category_catalog"] = catalog
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logger.error("Catálogo Shopee indisponível: %s", exc)
+                    catalog, selected, unresolved = {}, [], ["Catálogo indisponível"]
+                if unresolved:
+                    logger.warning("Categorias Shopee não resolvidas: %s", unresolved)
+                if not selected:
+                    method_stats[m_key]["unavailable_reason"] = "Nenhuma categoria válida selecionada"
+                budget = min(30, max(3, per_method_quota * 2))
+                # Stable independent cursor for every selected anchor and actual query category.
+                selected.sort(key=lambda n: n["id"])
+                anchor_ids = [n["id"] for n in selected]
+                anchor_key = "shopee_category_next_anchor"
+                next_anchor = self._discovery_value(anchor_key)
+                if next_anchor in list(map(str, anchor_ids)):
+                    i = list(map(str, anchor_ids)).index(next_anchor)
+                    selected = selected[i:] + selected[:i]
+                targets = {}
+                for anchor in selected:
+                    path = anchor["path_ids"]
+                    children = [n for n in catalog.values() if len(path) < n["level"] <= 3 and n["path_ids"][:len(path)] == path]
+                    # Explore direct children first, then level 3; never cross selected hierarchy.
+                    children.sort(key=lambda n: (n["level"], n["id"]))
+                    targets[anchor["id"]] = [anchor] + children
+                pending = deque(selected)
+                queried = set()
+                pools = {a["id"]: [] for a in selected}
+                diagnostics = {}
+                per_anchor_calls = Counter()
+                target_positions = {}
+                for a in selected:
+                    aid = a["id"]
+                    options = targets[aid]
+                    cursor = self._discovery_value(f"shopee_category_next_target_{aid}")
+                    target_positions[aid] = next((i for i, n in enumerate(options) if str(n["id"]) == cursor), 0)
+                while pending and budget > 0:
+                    anchor = pending.popleft()
+                    aid = anchor["id"]
+                    options = targets[aid]
+                    # At most one round through each target's pages in this run.
+                    choice = None
+                    for offset in range(len(options)):
+                        pos = (target_positions[aid] + offset) % len(options)
+                        cat = options[pos]
+                        cid = cat["id"]
+                        page_key = f"shopee_category_next_page_{cid}"
+                        page = self._discovery_page(page_key, 3)
+                        if (cid, page) not in queried:
+                            choice = (pos, cat, cid, page_key, page)
+                            break
+                    if choice is None:
                         continue
+                    pos, cat, cid, page_key, page = choice
+                    queried.add((cid, page))
+                    label = " > ".join(cat["path_names"])
+                    entry = diagnostics.setdefault(str(cid), {"name": label, "anchor": " > ".join(anchor["path_names"]), "pages": 0, "page_numbers": [], "received": 0, "compatible": 0, "candidates": 0, "errors": 0})
+                    budget -= 1
+                    per_anchor_calls[aid] += 1
+                    if per_anchor_calls[aid] == 1 and anchor_ids:
+                        self._discovery_save(anchor_key, anchor_ids[(anchor_ids.index(aid) + 1) % len(anchor_ids)])
+                    entry["pages"] += 1
+                    entry["page_numbers"].append(page)
+                    before_received = method_stats[m_key]["received"]
+                    try:
+                        nodes, has_next = self.get_offers_by_category(cid, page=page)
+                    except RuntimeError as exc:
+                        entry["errors"] += 1
+                        logger.warning("%s; cursor preservado em %s", exc, page)
+                        # Preserve the failed target's page, but rotate the anchor's next target
+                        # so an unavailable descendant cannot monopolize subsequent simulations.
+                        next_pos = (pos + 1) % len(options)
+                        target_positions[aid] = next_pos
+                        self._discovery_save(f"shopee_category_next_target_{aid}", options[next_pos]["id"])
+                        if method_stats[m_key]["queries"]:
+                            method_stats[m_key]["queries"][-1].update({"next_page": page, "cursor_reason": "erro: cursor preservado", "anchor_id": aid, "next_category_id": options[next_pos]["id"]})
+                        # No retry or reset of a failed query; other selected anchors continue.
+                        continue
+                    entry["received"] += method_stats[m_key]["received"] - before_received
+                    entry["compatible"] += len(nodes)
                     random.shuffle(nodes)
-                    raw_candidates_by_method[m_key].extend(
-                        _collect_dedup_candidates(nodes, cat, m_key, max_keep=10)
-                    )
-                random.shuffle(raw_candidates_by_method[m_key])
+                    kept = _collect_dedup_candidates(nodes, label, m_key)
+                    for offer in kept:
+                        offer["_source_anchor_id"] = aid
+                        offer["_source_category_id"] = cid
+                    pools[aid].extend(kept)
+                    entry["candidates"] += len(kept)
+                    next_page = page + 1 if has_next and page < 3 else 1
+                    self._discovery_save(page_key, next_page)
+                    next_pos = (pos + 1) % len(options)
+                    target_positions[aid] = next_pos
+                    self._discovery_save(f"shopee_category_next_target_{aid}", options[next_pos]["id"])
+                    reason = "avanço" if next_page > page else ("limite do rodízio" if has_next else "fim informado pela API")
+                    if method_stats[m_key]["queries"]:
+                        method_stats[m_key]["queries"][-1].update({"next_page": next_page, "cursor_reason": reason, "anchor_id": aid, "next_category_id": options[next_pos]["id"]})
+                    logger.info("[SHOPEE][CATEGORIES][%s] alvo=%s página=%s próxima=%s (%s) próximo alvo=%s", trace["scope"], cid, page, next_page, reason, options[next_pos]["id"])
+                    quota = max(2, math.ceil(per_method_quota / max(1, len(selected))))
+                    if novel_count(pools[aid]) < quota and per_anchor_calls[aid] < 3:
+                        pending.append(anchor)
+                queues = [deque(pool) for pool in pools.values() if pool]
+                while queues:
+                    for queue in queues:
+                        raw_candidates_by_method[m_key].append(queue.popleft())
+                    queues = [queue for queue in queues if queue]
+                if stats_out is not None:
+                    stats_out["category_diagnostics"] = diagnostics
+                    stats_out["unresolved_categories"] = unresolved
 
             elif m_key == "keywords":
-                sample_kws = random.sample(
-                    keywords, k=min(len(keywords), max(2, per_method_quota))
-                )
-                for kw in sample_kws:
-                    nodes, _ = self.get_best_selling_offers(
-                        keyword=kw, page=random.randint(1, 4), limit=50
-                    )
-                    if not nodes:
-                        nodes, _ = self.get_best_selling_offers(
-                            keyword=kw, page=1, limit=50
-                        )
-                    if not nodes:
+                if not keywords:
+                    method_stats[m_key]["unavailable_reason"] = "Nenhuma palavra-chave configurada"
+                # Stable per-term page cursors and round-robin across terms; bounded calls.
+                terms = list(dict.fromkeys(k.casefold() for k in keywords))
+                term_key = "shopee_keyword_next_term"
+                term_cursor = self._discovery_value(term_key)
+                if term_cursor in terms:
+                    offset = terms.index(term_cursor)
+                    terms = terms[offset:] + terms[:offset]
+                pending_terms = deque(terms)
+                term_calls = Counter()
+                queried_terms = set()
+                budget = min(12, max(3, per_method_quota))
+                pool = raw_candidates_by_method[m_key]
+                while pending_terms and budget > 0:
+                    kw = pending_terms.popleft()
+                    key = "shopee_keyword_next_page_" + hashlib.sha256(kw.encode()).hexdigest()[:20]
+                    page = self._discovery_page(key, 4)
+                    if (kw, page) in queried_terms:
+                        continue
+                    queried_terms.add((kw, page))
+                    budget -= 1
+                    term_calls[kw] += 1
+                    before = method_stats[m_key]["errors"]
+                    nodes, has_next = self.get_best_selling_offers(keyword=kw, page=page, limit=50)
+                    if term_calls[kw] == 1:
+                        self._discovery_save(term_key, terms[(terms.index(kw) + 1) % len(terms)])
+                    if method_stats[m_key]["errors"] > before:
+                        if method_stats[m_key]["queries"]:
+                            method_stats[m_key]["queries"][-1].update({"next_page": page, "cursor_reason": "erro: cursor preservado"})
                         continue
                     random.shuffle(nodes)
-                    raw_candidates_by_method[m_key].extend(
-                        _collect_dedup_candidates(
-                            nodes, f"Busca: {kw.title()}", m_key, max_keep=10
-                        )
+                    pool.extend(_collect_dedup_candidates(nodes, f"Busca: {kw.title()}", m_key))
+                    next_page = page + 1 if has_next and page < 4 else 1
+                    self._discovery_save(key, next_page)
+                    if method_stats[m_key]["queries"]:
+                        method_stats[m_key]["queries"][-1].update({"next_page": next_page, "cursor_reason": "avanço" if next_page > page else ("limite do rodízio" if has_next else "fim informado pela API")})
+                    if novel_count(pool) >= per_method_quota:
+                        break
+                    if term_calls[kw] < 3 and (kw, next_page) not in queried_terms:
+                        pending_terms.append(kw)
+                random.shuffle(pool)
+            method_stats[m_key]["elapsed_ms"] = round((time.perf_counter() - started_method) * 1000, 1)
+
+        trace["active"] = None
+
+        # Allocate slots round-robin, not entire pools. IDs are only consumed upon selection.
+        approved_by_method = raw_candidates_by_method
+        membership = Counter(
+            self._curation_item_id(o.get("itemId"))
+            for pool in approved_by_method.values() for o in pool
+        )
+        remaining = {m: list(pool) for m, pool in approved_by_method.items()}
+        chosen_ids = set()
+        chosen_titles = []
+        final_interleaved = []
+        sellers = Counter()
+        roots = Counter()
+        subcategories = Counter()
+        product_types = Counter()
+        buckets = Counter()
+        final_counts = Counter()
+        similarity_rejected = {m: set() for m in methods}
+
+        def identity(offer):
+            sid = self._curation_item_id(offer.get("shopId"))
+            name = (offer.get("shopName") or "").strip().casefold()
+            seller = ("id", sid) if sid else (("name", name) if name else None)
+            ids = offer.get("productCatIds")
+            path = tuple(str(i) for i in ids if str(i).isdecimal() and int(i) > 0) if isinstance(ids, list) else ()
+            root = path[0] if path else None
+            subcat = path[:2] if len(path) > 1 else None
+            ptype = self._extract_product_type_key(offer["productName"])
+            return seller, root, subcat, (root, ptype) if ptype else None
+
+        # Compute normalized seller/category/type only once per eligible candidate.
+        identities = {id(o): identity(o) for pool in approved_by_method.values() for o in pool}
+
+        def pick(method):
+            pool = remaining[method]
+            while pool:
+                # Same source bucket balance is useful for multiple marked categories/keywords.
+                pool[:] = [o for o in pool if self._curation_item_id(o.get("itemId")) not in chosen_ids]
+                if not pool:
+                    return False
+                def preference(o):
+                    seller, root, subcat, ptype = identities[id(o)]
+                    iid = self._curation_item_id(o.get("itemId"))
+                    return (iid in history_ids, membership[iid], buckets[(method, o.get("_source_anchor_id", o["_source_bucket"]))],
+                            sellers[seller] if seller else 0,
+                            subcategories[subcat] if subcat else 0,
+                            roots[root] if root else 0,
+                            product_types[ptype] if ptype else 0)
+                index = min(range(len(pool)), key=lambda i: preference(pool[i]))
+                offer = pool.pop(index)
+                iid = self._curation_item_id(offer.get("itemId"))
+                title = offer["productName"].strip()
+                url = offer.get("productLink") or offer.get("offerLink")
+                if chosen_titles:
+                    duplicate, _ = is_product_recently_used_or_blocked(
+                        candidate_title=title, candidate_url=url,
+                        days=dedup_days, threshold=dedup_threshold,
+                        extra_accepted_titles=chosen_titles,
+                        preloaded_db_profiles=[],
                     )
-                random.shuffle(raw_candidates_by_method[m_key])
-
-        # 2. Seleção com relaxamento progressivo em memória (0 chamadas extras à API)
-        selected_ids: set[int] = set()
-        approved_by_method: dict[str, list[dict]] = {m: [] for m in methods}
-        relax_level_used = 0
-
-        for relax_lvl in (0, 1, 2, 3):
-            total_approved = sum(len(v) for v in approved_by_method.values())
-            if total_approved >= count:
-                break
-            if relax_lvl > 0:
-                relax_level_used = relax_lvl
-
-            for m_key in shuffled_methods:
-                for offer in raw_candidates_by_method[m_key]:
-                    iid = offer.get("itemId")
-                    if iid in selected_ids:
+                    if duplicate:
+                        similarity_rejected[method].add(iid)
                         continue
-                    if not self._passes_quality_filters(
-                        offer,
-                        min_price=min_price,
-                        max_price=max_price,
-                        min_discount=min_discount,
-                        min_commission=min_commission,
-                        relax_level=relax_lvl,
-                    ):
-                        continue
+                chosen_ids.add(iid)
+                chosen_titles.append(title)
+                final_interleaved.append(offer)
+                final_counts[method] += 1
+                seller, root, subcat, ptype = identities[id(offer)]
+                if seller: sellers[seller] += 1
+                if root: roots[root] += 1
+                if subcat: subcategories[subcat] += 1
+                if ptype: product_types[ptype] += 1
+                buckets[(method, offer.get("_source_anchor_id", offer["_source_bucket"]))] += 1
+                return True
+            return False
 
-                    pname = (offer.get("productName") or "").strip()
-                    ptype = self._extract_product_type_key(pname)
-                    if ptype and ptype in seen_product_types:
-                        continue
-
-                    selected_ids.add(iid)
-                    if ptype:
-                        seen_product_types.add(ptype)
-                    accepted_titles.append(pname)
-                    approved_by_method[m_key].append(offer)
-                    b_lbl = offer.get("_source_bucket", m_key)
-                    accepted_buckets_count[b_lbl] = (
-                        accepted_buckets_count.get(b_lbl, 0) + 1
-                    )
-
-        if relax_level_used > 0:
-            relax_names = {
-                1: "Nível 1 (sem comissão mínima)",
-                2: "Nível 2 (sem comissão/desconto mínimos)",
-                3: "Nível 3 (mantendo apenas preço mínimo)",
-            }
-            logger.warning(
-                f"⚠️ [SHOPEE] Relaxamento progressivo acionado: {relax_names.get(relax_level_used)}."
-            )
-
-        # 3. Distribuição igualitária e intercalada (Round-Robin entre métodos ativos)
-        final_interleaved: list[dict] = []
-        rr_order = list(shuffled_methods)
-        while len(final_interleaved) < count and any(
-            approved_by_method[m] for m in rr_order
-        ):
-            for m_key in rr_order:
+        # First respect each planned quota, then distribute unused slots only among approved pools.
+        # Exclusive candidates get preference to reduce conflicts between methods.
+        while len(final_interleaved) < count:
+            progress = False
+            # Give scarce pools first choice within each round; random order breaks ties.
+            priority = sorted(shuffled_methods, key=lambda m: (
+                sum(self._curation_item_id(o.get("itemId")) not in chosen_ids for o in remaining[m])
+                / max(1, method_stats[m]["target"] - final_counts[m])
+            ))
+            for m in priority:
                 if len(final_interleaved) >= count:
                     break
-                if approved_by_method[m_key]:
-                    final_interleaved.append(approved_by_method[m_key].pop(0))
+                if final_counts[m] < method_stats[m]["target"] and pick(m):
+                    progress = True
+            if not progress:
+                break
+        while len(final_interleaved) < count:
+            progress = False
+            for m in sorted(shuffled_methods, key=lambda m: final_counts[m]):
+                if len(final_interleaved) >= count:
+                    break
+                if pick(m):
+                    progress = True
+            if not progress:
+                break
 
+        approved_ids = set(membership)
+        final_buckets = Counter(o["_source_bucket"] for o in final_interleaved)
+        rejections = Counter()
+        chosen_source = {self._curation_item_id(o.get("itemId")): o["_source_method"] for o in final_interleaved}
+        public_methods = {}
+        for m in methods:
+            entry = method_stats[m]
+            approved = approved_by_method[m]
+            overlaps = sum(1 for o in approved if self._curation_item_id(o.get("itemId")) in chosen_source and chosen_source[self._curation_item_id(o.get("itemId"))] != m)
+            rejections.update(entry["rejections"])
+            public_methods[m] = {
+                **{k: v for k, v in entry.items() if k not in ("received_ids", "rejections")},
+                "unique_received": len(entry["received_ids"]),
+                "rejections": dict(entry["rejections"]),
+                "approved": len(approved), "selected": final_counts[m],
+                "selected_elsewhere": overlaps,
+                "similarity_in_batch": len(similarity_rejected[m] - chosen_ids),
+                "unused": len(approved) - final_counts[m] - overlaps - len(similarity_rejected[m] - chosen_ids),
+            }
+            logger.info("[SHOPEE][%s] Recebidos=%s Aprovados=%s Meta=%s Selecionados=%s Consultas=%s Erros=%s",
+                        m.upper(), entry["received"], len(approved), entry["target"], final_counts[m], entry["calls"], entry["errors"])
         if stats_out is not None:
-            stats_out["skipped_duplicates"] = skipped_dups
-            stats_out["accepted_categories"] = accepted_buckets_count
-            stats_out["total_pool"] = sum(
-                len(v) for v in raw_candidates_by_method.values()
-            )
-            stats_out["relax_level"] = relax_level_used
-            stats_out["methods_used"] = methods
-
-        return final_interleaved, all_raw_backup
+            selected_categories = Counter(str(o.get("_source_category_id")) for o in final_interleaved if o.get("_source_method") == "categories")
+            for cid, category_entry in stats_out.get("category_diagnostics", {}).items():
+                category_entry["selected"] = selected_categories[cid]
+            if trace["scope"] == "lab":
+                stats_out["_page_history"] = trace["page_records"]
+            stats_out.update({
+                "skipped_duplicates": sum(rejections.get(k, 0) for k in ("produto_recente", "similaridade_historico", "duplicado_no_metodo", "termo_bloqueado")),
+                "accepted_categories": dict(final_buckets),
+                "total_pool": len(approved_ids), "relax_level": 0, "methods_used": methods,
+                "diagnostics": {
+                    "requested": count, "selected": len(final_interleaved), "shortfall": count - len(final_interleaved),
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+                    "calls": sum(v["calls"] for v in public_methods.values()),
+                    "http_attempts": sum(v["http_attempts"] for v in public_methods.values()),
+                    "errors": sum(v["errors"] for v in public_methods.values()),
+                    "received": sum(v["received"] for v in public_methods.values()),
+                    "unique_received": len(trace["received_ids"]), "approved_unique": len(approved_ids),
+                    "approved_memberships": sum(v["approved"] for v in public_methods.values()),
+                    "methods": public_methods, "rejections": dict(rejections),
+                    "diversity": {"methods": len(final_counts), "active_methods": len(methods),
+                                  "roots": len(roots), "subcategories": len(subcategories),
+                                  "sellers": len(sellers), "unknown_seller": len(final_interleaved)-sum(sellers.values()),
+                                  "max_per_seller": max(sellers.values(), default=0),
+                                  "duplicate_ids": len(final_interleaved)-len(chosen_ids)},
+                    "discovery": {"scope": trace["scope"], "history_runs": len(trace["history"]),
+                                  "history_unique": len(history_ids), "new_selected": len(chosen_ids - history_ids),
+                                  "repeated_selected": len(chosen_ids & history_ids),
+                                  "novelty_pct": round(100 * len(chosen_ids - history_ids) / len(chosen_ids), 1) if trace["history"] and chosen_ids else None,
+                                  "repeated_last_run": len(chosen_ids & {str(i) for i in trace["history"][-1]["selected_ids"]}) if trace["history"] else None,
+                                  "category_targets": len(stats_out.get("category_diagnostics", {})),
+                                  "comparable_pages": sum(q.get("overlap_pct") is not None for m in public_methods.values() for q in m["queries"])},
+                    "filters": {"min_price": min_price, "max_price": max_price,
+                                "min_discount": min_discount, "min_commission": min_commission},
+                },
+            })
+        # No unapproved backup: automatic collection and Laboratory use exactly the same strict pool.
+        return final_interleaved, []
 
     def simulate_shopee_offers_selection(
         self,
@@ -1279,13 +1621,10 @@ class ShopeeAffiliateAPI:
             methods_override if methods_override else self.get_active_search_methods()
         )
 
-        if categories_override:
-            target_categories_csv = ", ".join(categories_override)
+        if categories_override is not None:
+            target_categories_csv = ", ".join(map(str, categories_override))
         else:
-            target_categories_csv = (
-                get_config("shopee_target_categories")
-                or "Roupas Femininas, Moda Infantil, Sapatos Femininos"
-            )
+            target_categories_csv = get_config("shopee_target_categories") or ""
 
         keywords_csv = (
             keywords_override
@@ -1305,6 +1644,7 @@ class ShopeeAffiliateAPI:
         dedup_threshold = float(get_config("dedup_similarity_threshold") or "60")
 
         stats: dict = {}
+        simulation_history = self._load_lab_history()
         final_offers, _ = self._harvest_by_methods(
             count=count,
             target_date=target_date,
@@ -1315,6 +1655,7 @@ class ShopeeAffiliateAPI:
             keywords_csv=keywords_csv,
             blocked_terms=combined_blocked,
             stats_out=stats,
+            simulation_history=simulation_history,
         )
 
         items_formatted = []
@@ -1338,18 +1679,22 @@ class ShopeeAffiliateAPI:
                     "image_url": offer.get("imageUrl") or "",
                     "price_min": float(offer.get("priceMin") or 0),
                     "price_max": float(offer.get("priceMax") or 0),
-                    "discount_pct": int(offer.get("priceDiscountRate") or 0),
+                    "discount_pct": int(float(offer.get("priceDiscountRate") or 0)),
                     "commission_pct": self._commission_to_pct(
                         offer.get("commissionRate")
                     ),
                     "rating": float(offer.get("ratingStar") or 0),
-                    "sales": int(offer.get("sales") or 0),
+                    "sales": int(float(offer.get("sales") or 0)),
                     "category_name": offer.get("_source_bucket", "Shopee"),
+                    "source_method": offer.get("_source_method", ""),
+                    "shop_name": offer.get("shopName") or "",
+                    "shop_id": offer.get("shopId"),
                     "preview_message": preview_msg,
                     "raw_offer": offer,
                 }
             )
 
+        self._save_lab_history({iid for o in final_offers if (iid := self._curation_item_id(o.get("itemId")))}, stats.get("_page_history", []))
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
         return {
             "elapsed_ms": elapsed_ms,
@@ -1357,6 +1702,9 @@ class ShopeeAffiliateAPI:
             "relax_level": stats.get("relax_level", 0),
             "skipped_duplicates": stats.get("skipped_duplicates", 0),
             "accepted_categories": stats.get("accepted_categories", {}),
+            "category_diagnostics": stats.get("category_diagnostics", {}),
+            "unresolved_categories": stats.get("unresolved_categories", []),
+            "diagnostics": stats.get("diagnostics", {}),
             "items": items_formatted,
         }
 
@@ -1400,10 +1748,7 @@ class ShopeeAffiliateAPI:
             keywords_csv = get_config("auto_keywords") or ""
 
         active_methods = self.get_active_search_methods()
-        target_categories_csv = (
-            get_config("shopee_target_categories")
-            or "Roupas Femininas, Moda Infantil, Sapatos Femininos"
-        )
+        target_categories_csv = get_config("shopee_target_categories") or ""
 
         global_blocked = get_config("dedup_blocked_terms") or ""
         shopee_blocked = get_config("shopee_blocked_terms") or ""
@@ -1421,7 +1766,7 @@ class ShopeeAffiliateAPI:
         )
         t_harvest_start = time.perf_counter()
         stats: dict = {}
-        final_offers, all_raw_backup = self._harvest_by_methods(
+        final_offers, _ = self._harvest_by_methods(
             count=count,
             target_date=target_date,
             dedup_days=dedup_days,
@@ -1435,37 +1780,8 @@ class ShopeeAffiliateAPI:
         t_harvest = time.perf_counter() - t_harvest_start
         t_format_start = time.perf_counter()
 
-        # Fallback seguro caso ainda falte item após o relaxamento progressivo
-        if len(final_offers) < count and all_raw_backup:
-            missing = count - len(final_offers)
-            logger.warning(
-                f"⚠️ Pool estrito de {dedup_days}d rendeu {len(final_offers)}/{count}. Acionando fallback seguro para +{missing}..."
-            )
-            already_chosen_ids = {o.get("itemId") for o in final_offers}
-            random.shuffle(all_raw_backup)
-            for backup_offer in all_raw_backup:
-                if len(final_offers) >= count:
-                    break
-                b_id = backup_offer.get("itemId")
-                if not b_id or b_id in already_chosen_ids:
-                    continue
-                b_name = (backup_offer.get("productName") or "").strip()
-                if self._is_title_blocked(b_name, combined_blocked):
-                    continue
-                b_url = (
-                    backup_offer.get("productLink")
-                    or backup_offer.get("offerLink")
-                    or f"https://shopee.com.br/product/0/{b_id}"
-                )
-                if is_offer_recent(
-                    b_url,
-                    item_id=b_id,
-                    days=max(7, dedup_days // 2),
-                    target_date=target_date,
-                ):
-                    continue
-                already_chosen_ids.add(b_id)
-                final_offers.append(backup_offer)
+        if len(final_offers) < count:
+            logger.info("Shopee: %s/%s ofertas elegíveis. Filtros preservados; sem fallback.", len(final_offers), count)
 
         added = 0
         for offer in final_offers:
@@ -1475,6 +1791,9 @@ class ShopeeAffiliateAPI:
                 or offer.get("offerLink")
                 or f"https://shopee.com.br/product/0/{item_id}"
             )
+            if is_offer_recent(product_url, item_id=item_id, days=dedup_days, target_date=target_date):
+                logger.info("Shopee: oferta %s tornou-se recente antes do enfileiramento", item_id)
+                continue
             aff_link = (
                 offer.get("offerLink")
                 or self.generate_short_link(product_url)

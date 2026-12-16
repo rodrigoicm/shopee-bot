@@ -51,7 +51,7 @@
                     </div>
                     <div class="col-md-8">
                         <label class="small fw-bold">Categorias Desejadas (usado se "Categorias Marcadas" estiver ativo)</label>
-                        <div class="row g-1 p-2 bg-light border rounded" style="max-height: 140px; overflow-y: auto;">
+                        <div class="row g-1 p-2 bg-light border rounded" style="max-height: 320px; overflow-y: auto;">
                             {{ shopee_cat_lab_html | safe }}
                         </div>
                     </div>
@@ -59,6 +59,59 @@
                         <button type="submit" class="btn fw-bold w-100 text-white" style="background-color:#ee4d2d;">🔍 Simular Shopee</button>
                     </div>
                 </form>
+                {% if shopee_lab_diagnostics %}
+                {% set d = shopee_lab_diagnostics %}
+                {% set labels = {"categoria_incompativel":"Categoria incompatível", "dados_invalidos":"Dados inválidos", "duplicado_no_metodo":"ID repetido no mesmo método", "termo_bloqueado":"Termo bloqueado", "preco_abaixo":"Preço abaixo do mínimo", "preco_acima":"Preço acima do máximo", "desconto_insuficiente":"Desconto insuficiente", "comissao_insuficiente":"Comissão insuficiente", "link_ausente":"Link ausente", "produto_recente":"Produto recente na fila", "similaridade_historico":"Similaridade com histórico"} %}
+                <div class="card border-0 shadow-sm mb-3">
+                    <div class="card-body">
+                        <h5 class="fw-bold mb-1">Diagnóstico da coleta</h5>
+                        <p class="small text-muted mb-3">Resultado original da última simulação, antes de aprovar itens para a fila. Filtros obrigatórios, sem relaxamento.</p>
+                        <div class="row g-2 mb-3">
+                            {% for label, value in [("Solicitados",d.requested),("Selecionados",d.selected),("Recebidos (ocorrências)",d.received),("IDs únicos recebidos",d.unique_received),("Produtos únicos elegíveis",d.approved_unique),("Tempo da coleta (s)", (d.elapsed_ms/1000)|round(2)),("Consultas GraphQL",d.calls),("Tentativas HTTP",d.http_attempts),("Consultas com erro",d.errors)] %}
+                            <div class="col-6 col-md-4 col-xl-3"><div class="p-2 bg-light rounded border h-100"><div class="small text-muted">{{ label }}</div><div class="fs-4 fw-bold">{{ value }}</div></div></div>
+                            {% endfor %}
+                        </div>
+                        {% if d.shortfall %}<div class="alert alert-warning py-2 small">Faltaram {{ d.shortfall }} ofertas elegíveis. Nenhum filtro comercial foi flexibilizado.</div>{% endif %}
+                        <h6 class="fw-bold">Distribuição por método</h6>
+                        <div class="table-responsive"><table class="table table-sm align-middle small">
+                            <thead><tr><th>Método</th><th class="text-end">Meta</th><th class="text-end">Recebidos</th><th class="text-end">Elegíveis</th><th class="text-end">Final</th><th class="text-end">Consultas</th><th class="text-end">Erros</th><th class="text-end">Tempo (s)</th></tr></thead>
+                            <tbody>{% for key, m in d.methods.items() %}<tr><td>{{ m.label }}{% if m.unavailable_reason %}<div class="text-warning">{{ m.unavailable_reason }}</div>{% endif %}</td><td class="text-end">{{ m.target }}</td><td class="text-end">{{ m.received }}</td><td class="text-end">{{ m.approved }}</td><td class="text-end fw-bold">{{ m.selected }}</td><td class="text-end">{{ m.calls }}</td><td class="text-end">{{ m.errors }}</td><td class="text-end">{{ (m.elapsed_ms/1000)|round(2) }}</td></tr>{% endfor %}</tbody>
+                        </table></div>
+                        <p class="small text-muted">Um produto elegível pode pertencer a vários métodos; os totais por método são participações, não a soma de IDs únicos. Vagas sobrantes são redistribuídas entre candidatos elegíveis.</p>
+                        <h6 class="fw-bold">Diversidade das ofertas selecionadas</h6>
+                        <div class="row g-2 mb-3">
+                            {% for label, value in [("Métodos representados", d.diversity.methods ~ "/" ~ d.diversity.active_methods),("Categorias principais",d.diversity.roots),("Subcategorias (nível 2)",d.diversity.subcategories),("Vendedores identificados",d.diversity.sellers),("Maior concentração por vendedor",d.diversity.max_per_seller),("Ofertas sem vendedor identificado",d.diversity.unknown_seller),("IDs repetidos",d.diversity.duplicate_ids)] %}
+                            <div class="col-6 col-md-4"><div class="p-2 border rounded h-100"><div class="small text-muted">{{ label }}</div><b>{{ value }}</b></div></div>
+                            {% endfor %}
+                        </div>
+                        {% if d.discovery is defined %}
+                        {% set discovery = d.discovery %}
+                        <h6 class="fw-bold">Diversidade entre simulações</h6>
+                        <div class="row g-2 mb-2">
+                            {% for label, value in [("Simulações anteriores consideradas",discovery.history_runs),("IDs no histórico de simulações",discovery.history_unique),("Ofertas fora do histórico recente",discovery.new_selected if discovery.history_runs else 'Sem referência'),("Repetidas nas últimas 5",discovery.repeated_selected if discovery.history_runs else '—'),("Repetidas na última",discovery.repeated_last_run if discovery.repeated_last_run is not none else '—'),("Taxa de novidade",(discovery.novelty_pct|string ~ '%') if discovery.novelty_pct is not none else '—'),("Categorias consultadas (IDs)",discovery.category_targets),("Páginas comparáveis",discovery.comparable_pages)] %}
+                            <div class="col-6 col-md-4"><div class="p-2 border rounded h-100"><div class="small text-muted">{{ label }}</div><b>{{ value }}</b></div></div>
+                            {% endfor %}
+                        </div>
+                        <p class="small text-muted">Preferência por IDs fora das últimas cinco simulações, sem impedir ofertas elegíveis. Cursores do Laboratório independentes da geração automática. A novidade é relativa ao histórico, não ao catálogo inteiro.</p>
+                        {% endif %}
+                        <h6 class="fw-bold">Rejeições durante a coleta</h6>
+                        <div class="row g-1 small mb-3">
+                            {% for reason, total in d.rejections|dictsort(by='value', reverse=true) if total %}<div class="col-md-6"><div class="d-flex justify-content-between border-bottom py-1"><span>{{ labels.get(reason, reason) }}</span><b>{{ total }}</b></div></div>{% else %}<div class="text-muted">Nenhuma rejeição registrada.</div>{% endfor %}
+                        </div>
+                        <p class="small text-muted">Contagem por ocorrência e primeiro motivo. Erros da API são contabilizados separadamente. Produtos elegíveis não escolhidos não são rejeições comerciais.</p>
+                        <details class="border rounded p-2 mb-2"><summary class="fw-semibold small">Detalhes da seleção e consultas</summary>
+                            {% for key, m in d.methods.items() %}
+                            <div class="mt-2 small"><b>{{ m.label }}</b> — Selecionados em outro método: {{ m.selected_elsewhere }} · Similaridade no lote: {{ m.similarity_in_batch }} · Elegíveis não utilizados: {{ m.unused }} · Respostas vazias: {{ m.empty_responses }}
+                                {% if m.rejections %}<div class="text-muted">Rejeições: {% for reason, total in m.rejections|dictsort(by='value', reverse=true) if total %}{{ labels.get(reason, reason) }}: {{ total }}{% if not loop.last %} · {% endif %}{% endfor %}</div>{% endif %}
+                                {% if m.queries %}<div class="table-responsive"><table class="table table-sm mb-1"><thead><tr><th>Operação</th><th>Página</th><th>Categoria</th><th>Status</th><th>Retorno</th><th>IDs já vistos em outras páginas</th><th>Próximo cursor</th><th>ms</th></tr></thead><tbody>{% for q in m.queries %}<tr><td>{{ q.operation }}{% if q.keyword is defined %}<div>{{ q.keyword }}</div>{% endif %}{% if q.shop_id is defined %}<div>Loja {{ q.shop_id }}</div>{% endif %}</td><td>{{ q.page or '—' }}</td><td>{{ q.category_id|default('—') }}{% if q.anchor_id is defined %}<div class="text-muted">Seleção {{ q.anchor_id }}</div>{% endif %}</td><td>{{ q.status }}</td><td>{{ q.received|default('—') }}</td><td>{% if q.overlap_pct is defined and q.overlap_pct is not none %}{{ q.overlap_ids }}/{{ q.unique_ids }} ({{ q.overlap_pct }}%){% else %}—{% endif %}</td><td>{{ q.next_page|default('—') }}{% if q.cursor_reason is defined %}<div class="text-muted">{{ q.cursor_reason }}</div>{% endif %}{% if q.next_category_id is defined %}<div>Alvo {{ q.next_category_id }}</div>{% endif %}</td><td>{{ q.elapsed_ms }}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
+                            </div>{% endfor %}
+                        </details>
+                        <p class="small text-muted">Sobreposição: IDs retornados também em páginas diferentes da mesma consulta (lote atual e até cinco simulações anteriores); não compara categorias, lojas ou termos distintos.</p>
+                        {% if shopee_lab_category_diagnostics %}<details class="border rounded p-2"><summary class="fw-semibold small">Diagnóstico por categoria consultada</summary><div class="table-responsive"><table class="table table-sm small"><thead><tr><th>Categoria consultada / seleção</th><th>Páginas</th><th>Recebidos</th><th>Compatíveis</th><th>Elegíveis</th><th>Final</th><th>Erros</th></tr></thead><tbody>{% for cid, c in shopee_lab_category_diagnostics.items() %}<tr><td>{{ c.name }} ({{ cid }}){% if c.anchor is defined %}<div class="text-muted">Seleção: {{ c.anchor }}</div>{% endif %}</td><td>{{ c.page_numbers|join(', ') }}</td><td>{{ c.received }}</td><td>{{ c.compatible }}</td><td>{{ c.candidates }}</td><td>{{ c.selected }}</td><td>{{ c.errors }}</td></tr>{% endfor %}</tbody></table></div></details>{% endif %}
+                        {% if shopee_lab_unresolved_categories %}<div class="alert alert-warning py-2 small mt-2">Categorias não resolvidas: {{ shopee_lab_unresolved_categories|join(', ') }}</div>{% endif %}
+                    </div>
+                </div>
+                {% endif %}
                 {{ shopee_lab_results_html | safe }}
             </div>
 
