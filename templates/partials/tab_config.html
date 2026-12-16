@@ -119,14 +119,14 @@
                             <label class="small fw-bold text-success mb-0">
                                 ✅ Categorias Desejadas na Shopee ({{ available_shopee_cats_count }} disponíveis | Última sync: {{ shopee_cats_updated_at }}):
                             </label>
-                            <button type="submit" formaction="/shopee/sync-categories" formmethod="POST" class="btn btn-sm btn-outline-danger fw-semibold">
+                            <button type="submit" formaction="/shopee/sync-categories" formmethod="POST" formnovalidate class="btn btn-sm btn-outline-danger fw-semibold">
                                 🔄 Buscar/Atualizar Categorias da Shopee
                             </button>
                         </div>
                         <div class="p-3 bg-light border rounded" style="max-height: 380px; overflow-y: auto;">
                             {{ shopee_cat_checkboxes_html | safe }}
                         </div>
-                        <input type="text" name="shopee_custom_categories" value="{{ shopee_custom_cats_str }}" placeholder="Outras categorias/nichos desejados (separados por vírgula)" class="form-control form-control-sm mt-2">
+                        <small class="text-muted">Selecione uma categoria pai para incluir toda sua hierarquia, ou abra-a e selecione apenas os descendentes desejados. Se o pai estiver marcado, prevalece sobre os filhos. Níveis 4 e 5 não são selecionáveis. Use Palavras-chave Extras para nichos livres.</small>
                     </div>
 
                     <div class="col-md-12">

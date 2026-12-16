@@ -43,6 +43,9 @@
                 <a class="sidebar-link {{ 'active' if tab == 'vendas' else '' }}" href="/?tab=vendas&selected_date={{ current_date }}&sales_days={{ sales_days }}&sales_platform={{ sales_platform }}&sales_status={{ sales_status }}">
                     <span>💰 Vendas & Comissões</span>
                 </a>
+                <a class="sidebar-link {{ 'active' if tab == 'whatsapp' else '' }}" href="/?tab=whatsapp&selected_date={{ current_date }}">
+                    <span>💬 WhatsApp</span>
+                </a>
                 <a class="sidebar-link {{ 'active' if tab == 'config' else '' }}" href="/?tab=config&cfg_sub={{ cfg_sub }}&selected_date={{ current_date }}">
                     <span>⚙️ Configurações</span>
                 </a>
@@ -72,6 +75,7 @@
                     </form>
                 </div>
                 <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <button type="button" id="dispatch-toggle" class="btn btn-sm btn-outline-secondary">Consultar motor</button>
                     <span class="badge bg-primary-subtle text-primary border border-primary-subtle px-3 py-2">📋 Total: {{ total_offers }}</span>
                     <span class="badge bg-success-subtle text-success border border-success-subtle px-3 py-2">✅ Enviadas: {{ sent_offers }}</span>
                     <span class="badge bg-warning-subtle text-dark border border-warning px-3 py-2">⏳ Pendentes: {{ pending_offers }}</span>
@@ -90,5 +94,6 @@
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script src="/static/js/portal.js"></script>
+<script>(()=>{const b=document.getElementById('dispatch-toggle');let active=null;async function state(change){const f=new FormData();if(change)f.append('active',String(!active));const r=await fetch('/whatsapp/dispatch-state',{method:change?'POST':'GET',headers:{'X-Promo-Local':'1'},body:change?f:undefined});if(!r.ok)throw Error('Falha ao consultar motor');active=(await r.json()).active;b.textContent=active?'⏸ Pausar disparos':'▶ Retomar disparos';}b.onclick=async()=>{b.disabled=true;try{if(active!==null&&confirm(active?'Pausar novos ciclos? Um disparo em andamento pode terminar.':'Retomar disparos automáticos?'))await state(true);else await state(false);}catch(e){alert(e.message);}finally{b.disabled=false;}};state(false).catch(()=>{b.textContent='Consultar motor';});})();</script>
 </body>
 </html>

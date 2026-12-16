@@ -31,3 +31,23 @@ desktop.ini
 # IDE
 .vscode/
 .idea/
+
+evolution/.env
+evolution/backups/
+
+# Evolution API
+evolution/.env
+evolution/backups/
+evolution/*.bak
+
+# Ambiente virtual Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Credenciais
+.env
+
+# Backups de código
+*.bak

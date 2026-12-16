@@ -1,3 +1,4 @@
+from whatsapp_service import dispatch_registered
 import asyncio
 import html
 import logging
@@ -644,69 +645,11 @@ async def handle_whatsapp_dispatch(update: Update, context: ContextTypes.DEFAULT
         )
         return
 
-    if choice == "send_group_principal":
-        status_msg = await query.message.reply_text(
-            "⏳ Enviando para o Grupo Principal..."
-        )
-        success = await send_whatsapp_offer(
-            WHATSAPP_GROUP_PRINCIPAL,
-            message_text,
-            media_url,
-        )
-
-        if success:
-            await status_msg.edit_text(
-                "✅ Oferta disparada com sucesso para o Grupo Principal!"
-            )
-        else:
-            await status_msg.edit_text(
-                "❌ Falha ao disparar para o Grupo Principal. Verifique os logs."
-            )
-
-    elif choice == "send_group_parceria":
-        status_msg = await query.message.reply_text(
-            "⏳ Enviando para o Grupo Parceria..."
-        )
-        success = await send_whatsapp_offer(
-            WHATSAPP_GROUP_PARCERIA,
-            message_text,
-            media_url,
-        )
-
-        if success:
-            await status_msg.edit_text(
-                "✅ Oferta disparada com sucesso para o Grupo Parceria!"
-            )
-        else:
-            await status_msg.edit_text(
-                "❌ Falha ao disparar para o Grupo Parceria. Verifique os logs."
-            )
-
-    elif choice == "send_group_all":
-        status_msg = await query.message.reply_text(
-            "⏳ Enviando para todos os grupos..."
-        )
-
-        success_principal = await send_whatsapp_offer(
-            WHATSAPP_GROUP_PRINCIPAL,
-            message_text,
-            media_url,
-        )
-        await asyncio.sleep(6)
-        success_parceria = await send_whatsapp_offer(
-            WHATSAPP_GROUP_PARCERIA,
-            message_text,
-            media_url,
-        )
-
-        if success_principal and success_parceria:
-            await status_msg.edit_text(
-                "✅ Oferta disparada com sucesso para todos os grupos!"
-            )
-        else:
-            await status_msg.edit_text(
-                "⚠️ Disparo concluído, mas um dos grupos falhou. Verifique os logs."
-            )
+    target = {'send_group_principal':'principal','send_group_parceria':'parceria','send_group_all':'all'}.get(choice)
+    if target:
+        status_msg = await query.message.reply_text('Enviando aos grupos cadastrados...')
+        results = await dispatch_registered(target, message_text, media_url, context.user_data.get('last_media_type') or 'image')
+        await status_msg.edit_text(f'Envios aceitos: {sum(results)}/{len(results)}. Confira os logs.')
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

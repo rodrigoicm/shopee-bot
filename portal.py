@@ -15,6 +15,7 @@ from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from database import DB_NAME, get_config, update_config, add_to_queue, delete_offer
 from shopee_service import ShopeeAffiliateAPI
+from shopee_categories import resolve_selection, updated_at
 import ml_offer
 import offer_comparator
 import ml_auto
@@ -44,6 +45,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="PromoCuiabá — Plataforma de Automação de Ofertas")
+from evolution_service import router as evolution_router
+from whatsapp_service import dispatch_registered
+app.include_router(evolution_router)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 templates = Jinja2Templates(directory="templates")
 
@@ -438,35 +442,31 @@ async def dashboard(
 
     available_shopee_cats = ShopeeAffiliateAPI.get_available_shopee_categories()
 
-    shopee_cat_checkboxes_html = ""
-    shopee_cat_lab_html = ""
-    known_shopee_cats_lower = set()
-    for idx, (cat_label, cat_meta) in enumerate(available_shopee_cats.items()):
-        known_shopee_cats_lower.add(cat_label.lower())
-        is_checked = "checked" if cat_label.lower() in shopee_target_cats_lower else ""
-        sub_list = (
-            (cat_meta.get("subterms") or []) if isinstance(cat_meta, dict) else []
-        )
-        sub_preview = ", ".join(sub_list[:6])
-        shopee_cat_checkboxes_html += f"""
-        <div class="col-md-3 col-sm-6">
-            <div class="form-check" title="Subcategorias: {html.escape(sub_preview)}">
-                <input class="form-check-input" type="checkbox" name="shopee_cat_checks" value="{html.escape(cat_label)}" id="shpCat{idx}" {is_checked}>
-                <label class="form-check-label small" for="shpCat{idx}">{html.escape(cat_label)} <span class="text-muted" style="font-size:0.7rem;">({len(sub_list)})</span></label>
-            </div>
-        </div>
-        """
-        shopee_cat_lab_html += f"""
-        <div class="col-md-3 col-sm-6">
-            <div class="form-check" title="Subcategorias: {html.escape(sub_preview)}">
-                <input class="form-check-input" type="checkbox" name="cats" value="{html.escape(cat_label)}" id="labShpCat{idx}" {is_checked}>
-                <label class="form-check-label small" for="labShpCat{idx}">{html.escape(cat_label)} <span class="text-muted" style="font-size:0.7rem;">({len(sub_list)})</span></label>
-            </div>
-        </div>
-        """
-    shopee_custom_cats_str = ", ".join(
-        c for c in shopee_target_cats_list if c.lower() not in known_shopee_cats_lower
-    )
+    shopee_custom_cats_str = ""
+    if available_shopee_cats:
+        shopee_cats_updated_at = updated_at()
+        selected, unresolved = resolve_selection(shopee_target_cats_list, available_shopee_cats)
+        chosen = {n["id"] for n in selected}
+        children = {}
+        for node in available_shopee_cats.values():
+            if node["level"] <= 3:
+                children.setdefault(node["parent_id"], []).append(node)
+        def render_shopee(parent, field, prefix):
+            parts = []
+            for node in sorted(children.get(parent, []), key=lambda n: n["name"].casefold()):
+                cid = node["id"]
+                name = html.escape(node["name"])
+                checked = "checked" if cid in chosen else ""
+                box = f'<input class="form-check-input me-2" type="checkbox" name="{field}" value="{cid}" id="{prefix}{cid}" {checked}><label for="{prefix}{cid}" class="small">{name}</label>'
+                nested = render_shopee(cid, field, prefix)
+                parts.append(f'<details class="mb-1"><summary>{box}</summary><div class="ms-4">{nested}</div></details>' if nested else f'<div class="mb-1">{box}</div>')
+            return "".join(parts)
+        warning = ('<div class="text-warning small">Categorias antigas não resolvidas: ' + html.escape(", ".join(unresolved)) + '</div>') if unresolved else ""
+        shopee_cat_checkboxes_html = warning + render_shopee(None, "shopee_cat_checks", "shpCat")
+        shopee_cat_lab_html = warning + render_shopee(None, "cats", "labShpCat")
+    else:
+        shopee_cats_updated_at = "Ainda não sincronizado"
+        shopee_cat_checkboxes_html = shopee_cat_lab_html = '<div class="text-warning small">Atualize o catálogo antes de selecionar categorias.</div>'
 
     ml_auto_enabled = configs.get("ml_auto_enabled", "0") == "1"
     amazon_enabled = configs.get("amazon_auto_enabled", "0") == "1"
@@ -736,7 +736,7 @@ async def dashboard(
         if synced_cats > 0:
             alert_html = f'<div class="alert alert-success shadow-sm border-0 py-2">🔄 <b>{synced_cats} categorias oficiais ({s_lbl})</b> foram buscadas e atualizadas com sucesso!</div>'
         else:
-            alert_html = f'<div class="alert alert-warning shadow-sm border-0 py-2">⚠️ Não foi possível atualizar as categorias de {s_lbl} agora; mantendo lista em cache.</div>'
+            alert_html = f'<div class="alert alert-warning shadow-sm border-0 py-2">⚠️ Não foi possível atualizar as categorias de {s_lbl} agora; catálogo anterior preservado, se existente.</div>'
     elif ai_updated is not None:
         if ai_updated > 0:
             alert_html = f'<div class="alert alert-info shadow-sm border-0 py-2">✨ <b>Copy com IA gerada e aplicada em {ai_updated} oferta(s)!</b> Clique em "👁️ Ver" na fila para conferir.</div>'
@@ -1109,6 +1109,8 @@ async def dashboard(
             )
             c_comm = cand.get("commission_pct", 0)
             c_meta = f"⭐ {cand.get('rating', 0):.1f} | 🔥 {cand.get('sales', 0)} vendidos | 💰 {c_comm:.1f}% com."
+            c_shop = html.escape(cand.get("shop_name") or "Loja não informada")
+            c_method = html.escape(SHOPEE_SEARCH_METHODS.get(cand.get("source_method"), "Shopee"))
             sug_kw = _suggest_first_keyword(cand.get("title", ""))
 
             shp_cards_html += f"""
@@ -1124,6 +1126,7 @@ async def dashboard(
                             <h6 class="fw-bold mb-1">{c_title}</h6>
                             <div class="fs-5 fw-bold text-primary mb-1">{c_cur}</div>
                             <small class="text-muted">{c_meta}</small>
+                            <div class="small text-muted">{c_method} · {c_shop}</div>
                             <div class="d-flex gap-2 flex-wrap mt-2">
                                 <button type="button" class="btn btn-sm btn-outline-dark" data-bs-toggle="modal" data-bs-target="#modalShpLab{idx}">
                                     📝 Ver Mensagem
@@ -1181,10 +1184,9 @@ async def dashboard(
                         <div>
                             <b>⏱️ Tempo:</b> {shopee_lab_data.get('elapsed_ms', 0)} ms |
                             <b>📦 Pool Válido:</b> {shopee_lab_data.get('total_pool', 0)} |
-                            <b>🎚️ Relaxamento:</b> Nível {shopee_lab_data.get('relax_level', 0)} |
-                            <b>🛡️ Repetidos/Bloqueados Barrados:</b> {shopee_lab_data.get('skipped_duplicates', 0)}
+                            <b>Filtros comerciais:</b> estritos
                         </div>
-                        <div class="mt-1"><b>✅ Categorias lidas:</b> {acc_badges}</div>
+                        <div class="mt-1"><b>Origens das ofertas selecionadas na simulação:</b> {acc_badges}</div>
                     </div>
                     <div class="col-md-3 text-end">
                         <form action="/shopee-lab/approve-all" method="POST">
@@ -1731,6 +1733,9 @@ async def dashboard(
             "shopee_cat_lab_html": shopee_cat_lab_html,
             "shopee_custom_cats_str": shopee_custom_cats_str,
             "shopee_lab_results_html": shopee_lab_results_html,
+            "shopee_lab_diagnostics": shopee_lab_data.get("diagnostics", {}) if shopee_lab_data else {},
+            "shopee_lab_category_diagnostics": shopee_lab_data.get("category_diagnostics", {}) if shopee_lab_data else {},
+            "shopee_lab_unresolved_categories": shopee_lab_data.get("unresolved_categories", []) if shopee_lab_data else [],
             "shopee_min_price": shopee_min_price,
             "shopee_max_price": shopee_max_price,
             "shopee_min_discount": shopee_min_discount,
@@ -1813,21 +1818,12 @@ async def sync_shopee_categories_route(
     selected_date: str = Form(""),
     return_tab: str = Form("config"),
 ):
-    res = await asyncio.to_thread(ShopeeAffiliateAPI.fetch_dynamic_shopee_categories)
-    if isinstance(res, tuple):
-        cats_dict, ok = res
-        count_synced = len(cats_dict) if ok else 0
-    elif isinstance(res, dict):
-        count_synced = len(res)
-    else:
+    try:
+        cats_dict = await asyncio.to_thread(ShopeeAffiliateAPI.fetch_dynamic_shopee_categories)
+        count_synced = len(cats_dict)
+    except Exception as exc:
+        logger.warning("Falha na sincronização Shopee: %s", exc)
         count_synced = 0
-
-    if count_synced > 0:
-        cuiaba_tz = timezone(timedelta(hours=-4))
-        update_config(
-            "shopee_categories_updated_at",
-            datetime.now(cuiaba_tz).strftime("%d/%m/%Y %H:%M"),
-        )
 
     if return_tab == "laboratorio":
         return RedirectResponse(
@@ -1949,8 +1945,15 @@ async def shopee_lab_simulate(
     cats: list[str] = Form([]),
     methods: list[str] = Form([]),
 ):
-    if cats:
+    catalog = ShopeeAffiliateAPI.get_available_shopee_categories()
+    if catalog:
+        selected, unresolved = resolve_selection(cats, catalog)
+        if unresolved:
+            raise HTTPException(status_code=400, detail="Categorias inválidas")
+        cats = [str(n["id"]) for n in selected]
         update_config("shopee_target_categories", ", ".join(cats))
+    else:
+        cats = []
     if methods:
         update_config("shopee_search_methods", ",".join(methods))
 
@@ -1962,7 +1965,7 @@ async def shopee_lab_simulate(
             api.simulate_shopee_offers_selection,
             max(2, min(30, sim_count)),
             selected_date,
-            cats if cats else None,
+            cats,
             None,
             methods if methods else None,
         )
@@ -2299,16 +2302,12 @@ async def update_shopee_config(
         str(max(0.0, min(50.0, float(shopee_min_commission or 0)))),
     )
 
-    selected_shp_cats = form.getlist("shopee_cat_checks")
-    extra_shp_cats = [
-        c.strip() for c in shopee_custom_categories.split(",") if c.strip()
-    ]
-    all_shp_cats = list(selected_shp_cats) + [
-        e
-        for e in extra_shp_cats
-        if e.lower() not in {x.lower() for x in selected_shp_cats}
-    ]
-    update_config("shopee_target_categories", ", ".join(all_shp_cats))
+    catalog = ShopeeAffiliateAPI.get_available_shopee_categories()
+    if catalog:
+        selected, unresolved = resolve_selection(form.getlist("shopee_cat_checks"), catalog)
+        if unresolved:
+            raise HTTPException(status_code=400, detail="Categorias inválidas")
+        update_config("shopee_target_categories", ", ".join(str(n["id"]) for n in selected))
     update_config("shopee_blocked_terms", shopee_blocked_terms.strip())
     update_config("auto_keywords", auto_keywords.strip())
 
@@ -2593,40 +2592,7 @@ async def send_now(offer_id: int, target: str):
         store, product_url, saved_msg, saved_media, media_type, t_date = row
         formatted_message = saved_msg
         media_url = saved_media
-        success = False
-        if target == "all":
-            s1 = await asyncio.to_thread(
-                trigger_whatsapp_dispatch,
-                WHATSAPP_GROUP_PRINCIPAL,
-                formatted_message,
-                media_url,
-                media_type,
-            )
-            await asyncio.sleep(6)
-            s2 = await asyncio.to_thread(
-                trigger_whatsapp_dispatch,
-                WHATSAPP_GROUP_PARCERIA,
-                formatted_message,
-                media_url,
-                media_type,
-            )
-            success = s1 or s2
-        elif target == "principal":
-            success = await asyncio.to_thread(
-                trigger_whatsapp_dispatch,
-                WHATSAPP_GROUP_PRINCIPAL,
-                formatted_message,
-                media_url,
-                media_type,
-            )
-        elif target == "parceria":
-            success = await asyncio.to_thread(
-                trigger_whatsapp_dispatch,
-                WHATSAPP_GROUP_PARCERIA,
-                formatted_message,
-                media_url,
-                media_type,
-            )
+        success = any(await dispatch_registered(target, formatted_message, media_url, media_type)) if target in ("all", "principal", "parceria") else False
         if success:
             cursor.execute("UPDATE queue SET status = 'sent' WHERE id = ?", (offer_id,))
             conn.commit()

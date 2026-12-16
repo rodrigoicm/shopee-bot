@@ -18,5 +18,6 @@
         {% include "partials/tab_comparador.html" %}
         {% include "partials/tab_vendas.html" %}
         {% include "partials/tab_config.html" %}
+        {% if tab == "whatsapp" %}{% include "partials/tab_whatsapp.html" %}{% endif %}
     </div>
 {% endblock %}

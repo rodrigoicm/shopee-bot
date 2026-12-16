@@ -1,0 +1,6 @@
+FROM evoapicloud/evolution-api:v2.3.7
+COPY patch-thumbnail.cjs /tmp/patch-thumbnail.cjs
+RUN node -e "if(require('/evolution/node_modules/baileys/package.json').version !== '7.0.0-rc.9') process.exit(1)" \
+    && node /tmp/patch-thumbnail.cjs \
+    && node --check /evolution/node_modules/baileys/lib/Utils/messages-media.js \
+    && rm /tmp/patch-thumbnail.cjs

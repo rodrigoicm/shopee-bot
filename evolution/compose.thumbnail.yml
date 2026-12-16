@@ -1,0 +1,9 @@
+services:
+  evolution-api:
+    image: promocuiaba/evolution-api:2.3.7-thumbnail
+    build:
+      context: .
+      dockerfile: Dockerfile.thumbnail
+    environment:
+      PROMO_THUMB_WIDTH: ${PROMO_THUMB_WIDTH:-32}
+      PROMO_THUMB_QUALITY: ${PROMO_THUMB_QUALITY:-50}

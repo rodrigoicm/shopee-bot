@@ -1,3 +1,4 @@
+from whatsapp_service import dispatch_registered
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, time, timezone, timedelta
@@ -218,21 +219,10 @@ async def background_dispatcher():
 
                 final_media_type = "video" if is_video else "image"
 
-                success_p = await send_whatsapp_offer(
-                    WHATSAPP_GROUP_PRINCIPAL,
-                    fresh_msg,
-                    fresh_media,
-                    final_media_type,
-                )
-                await asyncio.sleep(random.uniform(6.0, 10.0))
-                success_par = await send_whatsapp_offer(
-                    WHATSAPP_GROUP_PARCERIA,
-                    fresh_msg,
-                    fresh_media,
-                    final_media_type,
-                )
-
-                if success_p or success_par:
+                if get_config('is_active') != '1':
+                    continue
+                results = await dispatch_registered('all', fresh_msg, fresh_media, final_media_type)
+                if any(results):
                     mark_offer_as_sent(offer_id)
                     logger.info(
                         f"✅ Oferta ID {offer_id} enviada e marcada como 'sent'!"
